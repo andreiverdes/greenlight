@@ -90,13 +90,13 @@ greenlight codescan /path/to/project
 greenlight codescan . --config path/to/.greenlight.yml
 ```
 
-24 rules, roughly 60 patterns, over Swift, Objective-C, React Native, and Expo.
+25 rules, roughly 60 patterns, over Swift, Objective-C, React Native, and Expo. Dart is not scanned, so for a Flutter app run `codescan` against the native `ios/` code and rely on `playscan`, `ipa`, and `privacy` for the rest. Citations follow the App Review Guidelines revision of October 16, 2026; `greenlight guidelines show <section>` prints any cited section.
 
 CRITICAL:
 
 - Private API usage (§2.5.1)
 - Hardcoded secrets and API keys (§1.6)
-- External payment for digital goods (§3.1.1)
+- External payment for digital goods (§3.1.1). Linking out to a permitted destination needs the StoreKit External Purchase Link Entitlement for that storefront (§3.1.1(a)); US storefront apps need none.
 - Dynamic code execution (§2.5.2)
 - Cryptocurrency mining (§3.1.5)
 - UIWebView, a removed API and a hard rejection (§2.5.1)
@@ -108,6 +108,7 @@ HIGH:
 - Missing ATT with ad or tracking SDKs (§5.1.2)
 - Account creation with no deletion path (§5.1.1)
 - A crypto exchange or on-ramp SDK, which usually needs licensing or a legal opinion (§3.1.5(b))
+- Code that detects App Review, the usual way to ship a hidden or dormant feature (§2.5.19, new in October 2026 and formerly part of §2.3.1)
 
 WARN:
 
@@ -139,18 +140,22 @@ Checks an Android app against Google Play's Developer Program Policies and its p
 Deadlines:
 
 - Target API level. New apps and updates must target API 36 from August 31, 2026. Apps below API 35 already lose distribution to new users on newer devices. CRITICAL / HIGH. Play runs a separate schedule for Wear OS, Android TV, Automotive, and XR, so an app declaring one of those form factors gets a WARN naming its track instead of a blocking finding on the phone schedule.
-- Play Billing Library. v7 and below lose support on August 31, 2026, and there is no direct v7 to v9 upgrade path. Versions reached through a variable or a version catalog `version.ref` are resolved. HIGH
+- Play Billing Library. v7 and below lost support on August 31, 2026 and can no longer be published, and there is no direct v7 to v9 upgrade path. HIGH. v8 loses support on August 31, 2027 (extendable to November 1, 2027). WARN. Versions reached through a variable or a version catalog `version.ref` are resolved, and a built APK or AAB is read too (see below).
+- October 29, 2026 policy update, each finding counting down to its date:
+  - Location. From January 27, 2027 `ACCESS_FINE_LOCATION` needs a Play Console declaration justifying why coarse location or the Android location button is insufficient, and apps targeting API 37+ must use the location button for one-time requests. WARN at targetSdk 37+, INFO below.
+  - Contacts. `READ_CONTACTS` at targetSdk 37+ needs a declaration from January 27, 2027 (WARN; INFO below 37). `MANAGE_CONTACTS` needs a declaration (API 38+, August 25, 2027). WARN
+  - Local network. `ACCESS_LOCAL_NETWORK` at targetSdk 37+ needs a declaration by August 25, 2027. WARN
 
 Restricted permissions, each of which needs an approved use case or a declaration form:
 
-- SMS and Call Log, including the July 2026 change that drops phone-call account verification as a permitted `READ_CALL_LOG` use
+- SMS and Call Log, including the change that drops phone-call account verification as a permitted `READ_CALL_LOG` use from January 27, 2027
 - `MANAGE_EXTERNAL_STORAGE` (All files access)
 - `QUERY_ALL_PACKAGES`, `REQUEST_INSTALL_PACKAGES`
 - `ACCESS_BACKGROUND_LOCATION`, which needs a declaration and a demo video
 - Broad photo and video access over the system Photo Picker (API 33+)
 - Accessibility Service, VPN service, and device admin, which are declared as a component's `android:permission` rather than a `<uses-permission>`
 - Overlays, usage stats
-- Contacts, ahead of the 2026 Contact Permissions policy
+- Contacts, local network, and fine location under the October 2026 policies above
 
 Manifest and build:
 
@@ -164,7 +169,7 @@ Manifest and build:
 
 `--apk` and `--aab` read the *merged* manifest, so they see permissions contributed by library manifests that a source scan structurally cannot. Every manifest and permission check above runs against a built artifact, plus the native code checks below.
 
-The three checks that read the Gradle model (Play Billing version, ads-SDK detection, auth-SDK detection) cannot run on an archive, because a built artifact does not carry one. The scan reports that gap as a finding rather than staying silent, so a clean artifact scan is never mistaken for a clean scan of everything. Source and artifact are complementary; `preflight` accepts both at once:
+Two checks read the Gradle model (ads-SDK detection, auth-SDK detection) and cannot run on an archive, because a built artifact does not carry one. The Play Billing version is read from the artifact instead: the library packages `billing.properties` (`version=7.1.1`) at the APK root, or `base/root/` in a bundle, with `META-INF/com.android.billingclient_billing.version` as a fallback. That covers Flutter and React Native apps, which get billing through a plugin their own Gradle files never name. When billing classes are present with no version file, the scan says the version could not be read. The scan reports the remaining gap as a finding rather than staying silent, so a clean artifact scan is never mistaken for a clean scan of everything. Source and artifact are complementary; `preflight` accepts both at once:
 
 ```bash
 greenlight preflight . --aab app-release.aab
@@ -204,12 +209,13 @@ Plists are parsed for real, binary and XML both, rather than string-matched. Ins
 - Launch storyboard presence
 - App size against the 200 MB cellular download limit
 - Embedded framework privacy manifests
+- Build SDK. Since April 28, 2026 App Store Connect accepts only builds made with the iOS 26 SDK (Xcode 26) or later; `DTSDKName` / `DTPlatformVersion` below 26 is CRITICAL
 
 ### `greenlight scan --app-id <ID>`
 
 ```bash
-greenlight auth setup                    # one-time: configure API key
-greenlight auth login                    # or: sign in with Apple ID
+greenlight auth setup                    # recommended, one-time: API key with a least-privileged role (see --help)
+greenlight auth login                    # alternative: Apple ID session, which carries your whole account
 greenlight scan --app-id 6758967212      # run all tiers
 ```
 

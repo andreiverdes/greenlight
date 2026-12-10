@@ -1177,3 +1177,132 @@ func TestBinaryXMLDecodesUsesFeatureRequired(t *testing.T) {
 		}
 	})
 }
+
+// A Flutter or React Native app gets the Play Billing Library through a
+// plugin, so only the built archive names its version.
+func TestScanArchiveReadsBillingVersion(t *testing.T) {
+	billingDex := append([]byte("dex\n035\x00"), []byte("Lcom/android/billingclient/api/BillingClient;")...)
+	cases := []struct {
+		name     string
+		aab      bool
+		entries  map[string][]byte
+		severity string // "" means no Play Billing finding
+		title    string // substring of the billing finding title
+		gapNames bool   // coverage gap still lists the billing check
+	}{
+		{"APK billing.properties v7", false, map[string][]byte{"billing.properties": []byte("#Generated\nversion=7.1.1\n")}, sevHigh, "7.1.1", false},
+		{"AAB billing.properties v8", true, map[string][]byte{"base/root/billing.properties": []byte("version=8.0.0\n")}, sevWarn, "8.0.0", false},
+		{"AAB billing.properties v9", true, map[string][]byte{"base/root/billing.properties": []byte("version=9.0.0\n")}, "", "", false},
+		{"APK META-INF fallback", false, map[string][]byte{"META-INF/com.android.billingclient_billing.version": []byte("6.2.1\n")}, sevHigh, "6.2.1", false},
+		{"AAB META-INF fallback", true, map[string][]byte{"base/root/META-INF/com.android.billingclient_billing.version": []byte("7.0.0")}, sevHigh, "7.0.0", false},
+		{"APK billing classes without version", false, map[string][]byte{"classes.dex": billingDex}, sevWarn, "could not be read", false},
+		{"AAB billing classes without version", true, map[string][]byte{"base/dex/classes2.dex": billingDex}, sevWarn, "could not be read", false},
+		{"APK without billing", false, map[string][]byte{"classes.dex": []byte("dex\n035\x00Lcom/example/Main;")}, "", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var path string
+			if tc.aab {
+				path = buildTestAAB(t, tc.entries)
+			} else {
+				path = buildTestAPK(t, tc.entries)
+			}
+			res, err := ScanArchive(path)
+			if err != nil {
+				t.Fatalf("ScanArchive: %v", err)
+			}
+			f := findByPolicy(res.Findings, "Play Billing Library")
+			if tc.severity == "" {
+				if f != nil {
+					t.Errorf("unexpected billing finding %q", f.Title)
+				}
+			} else {
+				if f == nil {
+					t.Fatal("billing finding missing")
+				}
+				if f.Severity != tc.severity || !strings.Contains(f.Title, tc.title) {
+					t.Errorf("got %s %q, want %s containing %q", f.Severity, f.Title, tc.severity, tc.title)
+				}
+			}
+			gap := findByTitle(res.Findings, "Dependency-based checks were skipped for this artifact")
+			if gap == nil {
+				t.Fatal("coverage gap finding missing")
+			}
+			if got := strings.Contains(gap.Detail, "Play Billing"); got != tc.gapNames {
+				t.Errorf("gap mentions Play Billing = %v, want %v: %s", got, tc.gapNames, gap.Detail)
+			}
+		})
+	}
+}
+
+// A crafted pool whose offsets all point into one long run of bytes would
+// decode to count*len bytes. The decoder must refuse it rather than allocate.
+func TestDecodeStringPoolRejectsAmplification(t *testing.T) {
+	const count = 2100
+	data := bytes.Repeat([]byte{0xFF}, 36000) // every position reads as a 32767-byte string
+	stringsStart := 28 + count*4
+	chunk := make([]byte, stringsStart+len(data))
+	binary.LittleEndian.PutUint16(chunk[0:2], 0x0001)
+	binary.LittleEndian.PutUint16(chunk[2:4], 28)
+	binary.LittleEndian.PutUint32(chunk[4:8], uint32(len(chunk)))
+	binary.LittleEndian.PutUint32(chunk[8:12], count)
+	binary.LittleEndian.PutUint32(chunk[16:20], stringPoolUTF8Flag)
+	binary.LittleEndian.PutUint32(chunk[20:24], uint32(stringsStart))
+	for i := range count {
+		binary.LittleEndian.PutUint32(chunk[28+i*4:], uint32(i)) // distinct, overlapping offsets
+	}
+	copy(chunk[stringsStart:], data)
+
+	if _, err := decodeStringPool(chunk); err == nil {
+		t.Fatal("an amplifying string pool decoded without error")
+	}
+
+	// Every entry sharing one offset decodes that string once and stays within budget.
+	for i := range count {
+		binary.LittleEndian.PutUint32(chunk[28+i*4:], 0)
+	}
+	pool, err := decodeStringPool(chunk)
+	if err != nil {
+		t.Fatalf("shared offsets should decode: %v", err)
+	}
+	if len(pool) != count || len(pool[count-1]) != 32767 {
+		t.Errorf("got %d entries, last of %d bytes", len(pool), len(pool[count-1]))
+	}
+}
+
+// Only the ELF header window is read, so a library larger than it is still
+// assessed from its program headers, and 32-bit ELF parses too.
+func TestReadELFAlignmentFromHeaderWindow(t *testing.T) {
+	big := append(buildTestELF(4096, true), make([]byte, 1<<20)...)
+	apk := buildTestAPK(t, map[string][]byte{"lib/arm64-v8a/libbig.so": big})
+	res, err := ScanArchive(apk)
+	if err != nil {
+		t.Fatalf("ScanArchive: %v", err)
+	}
+	if findByTitle(res.Findings, "Native libraries are not 16 KB aligned") == nil {
+		t.Error("a large 4 KB-aligned library was not flagged")
+	}
+
+	elf32 := make([]byte, 52+32)
+	copy(elf32, "\x7fELF")
+	elf32[4], elf32[5] = 1, 1
+	binary.LittleEndian.PutUint32(elf32[28:], 52) // e_phoff
+	binary.LittleEndian.PutUint16(elf32[42:], 32) // e_phentsize
+	binary.LittleEndian.PutUint16(elf32[44:], 1)  // e_phnum
+	binary.LittleEndian.PutUint32(elf32[52:], 1)  // PT_LOAD
+	binary.LittleEndian.PutUint32(elf32[52+28:], 0x1000)
+	var lib nativeLib
+	readELFAlignment(&lib, elf32)
+	if lib.ParseErr != nil || lib.SegmentAlign != 0x1000 {
+		t.Errorf("32-bit ELF: align %d, err %v", lib.SegmentAlign, lib.ParseErr)
+	}
+
+	// Program headers beyond the window are an error, not a silent pass.
+	far := buildTestELF(16384, true)
+	binary.LittleEndian.PutUint64(far[32:], 1<<20)
+	lib = nativeLib{}
+	readELFAlignment(&lib, far)
+	if lib.ParseErr == nil {
+		t.Error("program headers outside the read window should fail to parse")
+	}
+}

@@ -27,13 +27,15 @@
         {
           "section": "1.2",
           "title": "User-Generated Content",
-          "content": "Apps with user-generated content present particular challenges. Apps with UGC must have filtering, reporting, blocking, and content moderation.",
+          "content": "Apps that enable users to create, generate, upload, share, or otherwise contribute content (including social media, user-generated content platforms, and AI content creation apps) present particular challenges, including intellectual property infringement, nonconsensual intimate imagery, and anonymous bullying. Such apps must include a method for filtering objectionable material, a mechanism to report offensive content with timely responses, the ability to block abusive users, and published contact information. Developers who fail to implement appropriate safeguards or fail to remediate identified violations after notice may be considered in violation of the Developer Code of Conduct.",
           "common_violations": [
             "Missing content reporting mechanism",
             "No ability to block abusive users",
             "Inadequate content moderation",
             "No method for users to flag inappropriate content",
-            "Missing contact info for reporting concerns"
+            "Missing contact info for reporting concerns",
+            "AI content creation app without safeguards against objectionable or nonconsensual imagery",
+            "Failing to remediate reported violations after notice"
           ]
         },
         {
@@ -119,10 +121,33 @@
             "Screenshots that don't match actual app UI",
             "Description promises features that don't exist",
             "Wrong category selected",
-            "Hidden features not described in metadata",
+            "New features not described in the Notes for Review",
             "References to other mobile platforms (Android, Google Play, etc.)",
             "Mentioning competing platforms in keywords or description",
             "Misleading app previews"
+          ],
+          "subsections": [
+            {
+              "section": "2.3.1",
+              "title": "Accurate and specific review notes; no misleading marketing",
+              "content": "(a) All new features, functionality, and product changes must be described with specificity in the Notes for Review section of App Store Connect (generic descriptions will be rejected) and accessible for review. Marketing your app in a misleading way, such as promoting content or services it does not actually offer or promoting a false price, whether within or outside of the App Store, is grounds for removal and termination of your developer account. (b) Egregious or repeated behavior is grounds for removal from the Apple Developer Program. Hidden, dormant, or undocumented features are now covered by 2.5.19.",
+              "common_violations": [
+                "Generic or missing Notes for Review for new features",
+                "Promoting content or services the app does not offer",
+                "Promoting a false price"
+              ]
+            },
+            {
+              "section": "2.3.14",
+              "title": "Creative Assets",
+              "content": "Creative assets highlight the value of your app beyond app-in-use screenshots and previews, and can be used across the App Store, including the product page header and search results. They must pertain to your app's content and functionality or overarching brand, follow standard metadata guidelines, and be appropriate for all audiences. They should not include inappropriate content, references to other apps with an intent to mislead, unverifiable product claims, or specific or discounted pricing information.",
+              "common_violations": [
+                "Creative asset unrelated to the app's content or brand",
+                "Specific or discounted pricing in a creative asset",
+                "Unverifiable claims (\"#1\", \"best\") in a creative asset",
+                "Referencing other apps to mislead"
+              ]
+            }
           ]
         },
         {
@@ -148,7 +173,31 @@
             "Using non-WebKit rendering engines on iOS",
             "Background modes not justified by app functionality",
             "Dynamic code execution (eval, dlopen)",
-            "CodePush or similar hot-patching that changes app behavior significantly"
+            "CodePush or similar hot-patching that changes app behavior significantly",
+            "Hidden, dormant, or undocumented features"
+          ],
+          "subsections": [
+            {
+              "section": "2.5.1",
+              "title": "Public APIs and currently shipping OS",
+              "content": "Apps may only use public APIs and must run on the currently shipping OS. Phase out deprecated features, frameworks, or technologies that will no longer be supported, and use APIs and frameworks for their intended purposes."
+            },
+            {
+              "section": "2.5.2",
+              "title": "Self-contained bundles; no downloaded code",
+              "content": "Apps should be self-contained in their bundles, and may not read or write data outside the designated container area, nor may they download, install, or execute code which introduces or changes features or functionality of the app, including other apps. Educational apps that teach or let students test executable code may, in limited circumstances, download code that is completely viewable and editable by the user."
+            },
+            {
+              "section": "2.5.19",
+              "title": "Hidden, dormant, or undocumented features",
+              "content": "Don't include any hidden, dormant, or undocumented features in your app; your app's functionality should be clear to end users and App Review. Attempting to hide undocumented features in your app binary, such as through code obfuscation or other methods, is grounds for removal of your app from the App Store and termination of your developer account. (New in the October 16, 2026 revision; formerly covered by 2.3.1.)",
+              "common_violations": [
+                "Features switched on by a remote flag only after approval",
+                "Code paths that detect App Review and behave differently",
+                "Functionality hidden behind secret gestures, codes, or obfuscation",
+                "Features not described in the Notes for Review"
+              ]
+            }
           ]
         }
       ]
@@ -173,6 +222,18 @@
                 "Directing users to external purchase mechanisms for digital goods",
                 "Crypto/NFT purchases not using IAP for digital goods",
                 "Links or buttons to external payment pages"
+              ],
+              "subsections": [
+                {
+                  "section": "3.1.1(a)",
+                  "title": "Link to Other Purchase Methods",
+                  "content": "Developers may apply for entitlements to provide a link in their app to a permitted destination in order to purchase digital content or services. Under a StoreKit External Purchase Link Entitlement (or, where permitted, a Music Streaming Services Entitlement, now part of the same bullet), apps in specific regions may offer in-app purchase and also link to a permitted destination that informs users of other ways to purchase; approved destinations vary by region. These entitlements are not required for buttons, external links, or other calls to action in United States storefront apps. Misleading marketing, scams, or fraud in relation to the entitlement leads to removal.",
+                  "common_violations": [
+                    "External purchase link for digital goods without the entitlement outside the US storefront",
+                    "Linking to a destination the entitlement does not permit",
+                    "Using the entitlement in a storefront it does not cover"
+                  ]
+                }
               ]
             },
             {
@@ -329,7 +390,7 @@
     {
       "section": "5",
       "title": "Legal",
-      "content": "Apps must comply with all legal requirements in any location where they are available.",
+      "content": "Apps must comply with all legal requirements in any location where they are available. Apps that solicit, promote, or encourage criminal or clearly reckless behavior will be rejected. Apps found to facilitate human trafficking and/or the exploitation of children will be reported to the appropriate authorities, removed from the App Store, and blocked from alternative distribution.",
       "subsections": [
         {
           "section": "5.1",

@@ -667,14 +667,14 @@ dependencies { implementation 'com.android.billingclient:billing:7.1.1' }`,
 
 func TestBillingVersionSupportedIsClean(t *testing.T) {
 	root := writeProject(t, map[string]string{
-		"app/build.gradle": `dependencies { implementation("com.android.billingclient:billing-ktx:8.0.0") }`,
+		"app/build.gradle": `dependencies { implementation("com.android.billingclient:billing-ktx:9.0.0") }`,
 	})
 	res, err := Scan(root)
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}
 	if f := findByPolicy(res.Findings, "Play Billing Library"); f != nil {
-		t.Errorf("Billing 8 is supported, got %q", f.Title)
+		t.Errorf("Billing 9 has no announced end of support, got %q", f.Title)
 	}
 }
 
@@ -1084,7 +1084,7 @@ billing = { module = "com.android.billingclient:billing", version.ref = "billing
 // A supported version reached by reference must stay clean.
 func TestBillingVersionByReferenceSupportedIsClean(t *testing.T) {
 	root := writeProject(t, map[string]string{
-		"app/build.gradle": `ext { billingVersion = "8.0.0" }
+		"app/build.gradle": `ext { billingVersion = "9.0.0" }
 android { defaultConfig { targetSdk = 36 } }
 dependencies { implementation "com.android.billingclient:billing:$billingVersion" }`,
 	})
@@ -1093,6 +1093,84 @@ dependencies { implementation "com.android.billingclient:billing:$billingVersion
 		t.Fatalf("scan: %v", err)
 	}
 	if f := findByPolicy(res.Findings, "Play Billing Library"); f != nil {
-		t.Errorf("Billing 8 is supported, got %q", f.Title)
+		t.Errorf("Billing 9 has no announced end of support, got %q", f.Title)
+	}
+}
+
+// Billing 8 still publishes but has an announced end of support, so it warns
+// rather than blocks.
+func TestBillingVersion8Warns(t *testing.T) {
+	freezeClock(t, time.Date(2026, time.December, 10, 0, 0, 0, 0, time.UTC))
+	root := writeProject(t, map[string]string{
+		"app/build.gradle": `android { defaultConfig { targetSdk = 36 } }
+dependencies { implementation 'com.android.billingclient:billing:8.0.0' }`,
+	})
+	res, err := Scan(root)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	f := findByPolicy(res.Findings, "Play Billing Library")
+	if f == nil {
+		t.Fatal("Play Billing 8 was not reported")
+	}
+	if f.Severity != sevWarn {
+		t.Errorf("Billing 8 severity = %s, want %s", f.Severity, sevWarn)
+	}
+	if !strings.Contains(f.Detail, "August 31, 2027") {
+		t.Errorf("Billing 8 finding should name its deadline: %s", f.Detail)
+	}
+}
+
+// The October 29, 2026 policy update: contacts, manage contacts, local network
+// and fine location, each gated on the target level it binds at.
+func TestOct2026PermissionPolicies(t *testing.T) {
+	freezeClock(t, time.Date(2026, time.December, 10, 0, 0, 0, 0, time.UTC))
+	cases := []struct {
+		name      string
+		targetSDK string
+		perm      string
+		policy    string
+		severity  string // "" means no finding for the policy
+	}{
+		{"fine location below 37 is advisory", "36", "ACCESS_FINE_LOCATION", "Location Permissions", sevInfo},
+		{"fine location at 37 needs the location button", "37", "ACCESS_FINE_LOCATION", "Location Permissions", sevWarn},
+		{"coarse location alone is fine", "37", "ACCESS_COARSE_LOCATION", "Location Permissions", ""},
+		{"local network at 37 needs a declaration", "37", "ACCESS_LOCAL_NETWORK", "Local Network Permission", sevWarn},
+		{"local network below 37 is not bound", "36", "ACCESS_LOCAL_NETWORK", "Local Network Permission", ""},
+		{"manage contacts needs a declaration", "36", "MANAGE_CONTACTS", "Manage Contacts Permission", sevWarn},
+		{"read contacts below 37 is advisory", "36", "READ_CONTACTS", "Contact Permissions", sevInfo},
+		{"read contacts at 37 needs a declaration", "37", "READ_CONTACTS", "Contact Permissions", sevWarn},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := writeProject(t, map[string]string{
+				"app/build.gradle": "android { defaultConfig { targetSdk = " + tc.targetSDK + " } }",
+				"app/src/main/AndroidManifest.xml": manifestHeader + `
+    <uses-permission android:name="android.permission.` + tc.perm + `" />
+    <application />
+</manifest>`,
+			})
+			res, err := Scan(root)
+			if err != nil {
+				t.Fatalf("scan: %v", err)
+			}
+			n := countByPolicy(res.Findings, tc.policy)
+			if tc.severity == "" {
+				if n != 0 {
+					t.Fatalf("expected no %q finding, got %d", tc.policy, n)
+				}
+				return
+			}
+			if n != 1 {
+				t.Fatalf("expected exactly one %q finding, got %d", tc.policy, n)
+			}
+			f := findByPolicy(res.Findings, tc.policy)
+			if f.Severity != tc.severity {
+				t.Errorf("severity = %s, want %s", f.Severity, tc.severity)
+			}
+			if f.Doc == "" {
+				t.Error("finding has no Doc link")
+			}
+		})
 	}
 }

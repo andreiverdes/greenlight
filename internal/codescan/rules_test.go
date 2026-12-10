@@ -310,3 +310,40 @@ func TestFirstMatchOnly(t *testing.T) {
 		t.Errorf("expected exactly 1 finding (firstMatchOnly), got %d", len(got))
 	}
 }
+
+// Detecting App Review is a hidden-feature pattern, cited to 2.5.19 since the
+// October 2026 revision moved it out of 2.3.1. The in-app rating prompt API
+// shares the words and must stay clean.
+func TestReviewDetectionCites2519(t *testing.T) {
+	r := ruleByID(t, "review-detection")
+	if r.guideline != "2.5.19" {
+		t.Errorf("guideline = %q, want 2.5.19", r.guideline)
+	}
+	hits := []string{
+		`if isAppReview { return }`,
+		`const appReviewMode = config.flag("x")`,
+		`if (remote.bypass_store_review) unlock()`,
+		`let duringAppleReview = Date() < launch`,
+	}
+	for _, line := range hits {
+		got := r.Check(tsCtx(line))
+		if len(got) != 1 {
+			t.Errorf("%q: want 1 finding, got %d", line, len(got))
+			continue
+		}
+		if got[0].Guideline != "2.5.19" {
+			t.Errorf("%q: finding cites %q, want 2.5.19", line, got[0].Guideline)
+		}
+	}
+	clean := []string{
+		`import InAppReview from 'react-native-in-app-review'`,
+		`InAppReview.RequestInAppReview()`,
+		`SKStoreReviewController.requestReview()`,
+		`const reviewMode = "code"`,
+	}
+	for _, line := range clean {
+		if got := r.Check(tsCtx(line)); len(got) != 0 {
+			t.Errorf("%q: want no finding, got %+v", line, got)
+		}
+	}
+}

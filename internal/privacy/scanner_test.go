@@ -39,3 +39,22 @@ func TestRequiredReasonDetectsRealCallSites(t *testing.T) {
 		}
 	}
 }
+
+// A symlink may point outside the project; the scan must not read through it.
+func TestScanSkipsSymlinkedFiles(t *testing.T) {
+	outside := t.TempDir()
+	writeFile(t, outside, "Disk.swift", "func f() {\n  statfs(\"/\", &b)\n}\n")
+	dir := t.TempDir()
+	if err := os.Symlink(filepath.Join(outside, "Disk.swift"), filepath.Join(dir, "Disk.swift")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	res, err := Scan(dir)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	for _, api := range res.DetectedAPIs {
+		if api == "Disk Space" {
+			t.Fatal("Required Reason API detected through a symlinked file")
+		}
+	}
+}

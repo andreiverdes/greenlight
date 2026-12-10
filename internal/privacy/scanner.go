@@ -153,6 +153,12 @@ func Scan(projectPath string) (*ScanResult, error) {
 			}
 			return nil
 		}
+		// Walk reports symlinks via Lstat. Reading through one could pull in a
+		// file outside the project (an SSH key, a credentials file) and echo
+		// it into the report, so they are skipped.
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
 
 		lang := detectLang(path)
 		if lang == "" {
@@ -310,6 +316,9 @@ func findPrivacyManifest(root string) (string, string) {
 				}
 			}
 			return nil
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil // never read through a symlink; it may point outside the project
 		}
 
 		if strings.ToLower(info.Name()) == "privacyinfo.xcprivacy" {

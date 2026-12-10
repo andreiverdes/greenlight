@@ -385,6 +385,12 @@ func poolAt(pool []string, idx uint32) string {
 	return pool[idx]
 }
 
+// maxStringPoolBytes caps the decoded size of one string pool. Offsets are
+// attacker-controlled, so a small chunk whose entries all point at (or into)
+// the same long string would otherwise decode to count*len bytes. A real
+// manifest's pool is a few kilobytes.
+const maxStringPoolBytes = 64 << 20
+
 // decodeStringPool reads a RES_STRING_POOL chunk in either encoding.
 func decodeStringPool(chunk []byte) ([]string, error) {
 	if len(chunk) < 28 {
@@ -400,18 +406,33 @@ func decodeStringPool(chunk []byte) ([]string, error) {
 	}
 
 	out := make([]string, count)
-	for i := 0; i < count; i++ {
+	// Entries sharing an offset share one decoded string, and the budget
+	// counts each distinct offset once.
+	byPos := make(map[int]string)
+	total := 0
+	for i := range count {
 		offAt := 28 + i*4
 		rel := int(binary.LittleEndian.Uint32(chunk[offAt : offAt+4]))
 		pos := stringsStart + rel
 		if pos < 0 || pos >= len(chunk) {
 			continue
 		}
-		if utf8 {
-			out[i] = decodeUTF8String(chunk, pos)
-		} else {
-			out[i] = decodeUTF16String(chunk, pos)
+		if s, ok := byPos[pos]; ok {
+			out[i] = s
+			continue
 		}
+		var s string
+		if utf8 {
+			s = decodeUTF8String(chunk, pos)
+		} else {
+			s = decodeUTF16String(chunk, pos)
+		}
+		total += len(s)
+		if total > maxStringPoolBytes {
+			return nil, fmt.Errorf("string pool decodes to more than %d bytes", maxStringPoolBytes)
+		}
+		byPos[pos] = s
+		out[i] = s
 	}
 	return out, nil
 }

@@ -21,6 +21,11 @@ const (
 	docJul2026Policy   = "https://support.google.com/googleplay/android-developer/answer/17134731"
 	docPageSizes       = "https://developer.android.com/guide/practices/page-sizes"
 	doc64Bit           = "https://developer.android.com/google/play/requirements/64-bit"
+	// docOct2026Policy is the October 29, 2026 policy announcement, and
+	// docPermsPreview the permissions policy page carrying the upcoming
+	// Location, Contacts, Manage Contacts, and Local Network requirements.
+	docOct2026Policy = "https://support.google.com/googleplay/android-developer/answer/18100766"
+	docPermsPreview  = "https://support.google.com/googleplay/android-developer/answer/16909972"
 )
 
 // Google Play's published requirements, as of the 2026 cycle.
@@ -35,6 +40,9 @@ const (
 	// minSupportedBillingMajor is the lowest Play Billing Library major
 	// version still supported after billingDeadline.
 	minSupportedBillingMajor = 8
+	// currentBillingMajor is the first version with no announced end of
+	// support; minSupportedBillingMajor loses support on billing8Deadline.
+	currentBillingMajor = 9
 )
 
 var (
@@ -42,6 +50,13 @@ var (
 	// Play Billing Library 7 loses support on the same date. There is no
 	// v7-to-v9 upgrade path; v8 is a required stop.
 	billingDeadline = targetAPIDeadline
+	// Play Billing Library 8 loses support August 31, 2027, extendable in
+	// Play Console to November 1, 2027 (deprecation FAQ, December 2026).
+	billing8Deadline = time.Date(2027, time.August, 31, 0, 0, 0, 0, time.UTC)
+
+	// Deadlines from the October 29, 2026 policy update.
+	policyDeadlineJan2027 = time.Date(2027, time.January, 27, 0, 0, 0, 0, time.UTC)
+	policyDeadlineAug2027 = time.Date(2027, time.August, 25, 0, 0, 0, 0, time.UTC)
 
 	// now is a package variable so deadline wording is testable without
 	// waiting for the calendar.
@@ -187,12 +202,26 @@ func ruleTargetAPILevel(c *ruleContext) []Finding {
 }
 
 // rulePlayBillingVersion checks the Play Billing Library support window.
+// Versions below minSupportedBillingMajor can no longer be published; version
+// 8 still publishes but has an announced end of support.
 func rulePlayBillingVersion(c *ruleContext) []Finding {
-	if c.gradle.BillingVersion == 0 {
+	v := c.gradle.BillingVersion
+	if v == 0 || v >= currentBillingMajor {
 		return nil
 	}
-	if c.gradle.BillingVersion >= minSupportedBillingMajor {
-		return nil
+	if v >= minSupportedBillingMajor {
+		return []Finding{{
+			Severity: sevWarn,
+			Policy:   "Play Billing Library",
+			Title:    fmt.Sprintf("Play Billing Library %s loses support on %s", c.gradle.BillingVersionRaw, billing8Deadline.Format("January 2, 2006")),
+			Detail: fmt.Sprintf(
+				"Play Billing Library 8 is supported today, but after its deprecation date new apps and updates using it can no longer be published. %s; an extension to November 1, 2027 can be requested in Play Console.",
+				deadlinePhrase(billing8Deadline)),
+			Fix:  fmt.Sprintf("Plan the upgrade of com.android.billingclient:billing to %d.x (for Flutter or React Native, a release of the IAP plugin that bundles it).", currentBillingMajor),
+			Doc:  docBillingDeprecat,
+			File: c.gradle.BillingFile,
+			Line: c.gradle.BillingLine,
+		}}
 	}
 	return []Finding{{
 		Severity: sevHigh,
@@ -202,7 +231,7 @@ func rulePlayBillingVersion(c *ruleContext) []Finding {
 			"Play Billing Library 7 and below lose support and updates using them can no longer be published. %s. "+
 				"There is no direct 7-to-9 upgrade: the version 8 migration has to be done first.",
 			deadlinePhrase(billingDeadline)),
-		Fix:  fmt.Sprintf("Upgrade com.android.billingclient:billing to %d.x or higher.", minSupportedBillingMajor),
+		Fix:  fmt.Sprintf("Upgrade com.android.billingclient:billing to %d.x or higher (for Flutter or React Native, a release of the IAP plugin that bundles it).", minSupportedBillingMajor),
 		Doc:  docBillingDeprecat,
 		File: c.gradle.BillingFile,
 		Line: c.gradle.BillingLine,
@@ -220,8 +249,15 @@ type restrictedPermission struct {
 	fix      string
 	doc      string
 	// minTargetSDK gates policies that only bind above a target level; 0 means
-	// the policy applies regardless.
+	// the policy applies regardless. An unknown targetSdk is not exempted.
 	minTargetSDK int
+	// maxTargetSDK limits an entry to targets below it, for the softer
+	// counterpart of a minTargetSDK entry. An unknown targetSdk skips it, so
+	// the stricter entry reports alone.
+	maxTargetSDK int
+	// deadline, when set, appends the time left until the policy becomes
+	// mandatory to the detail.
+	deadline time.Time
 	// componentBound marks a BIND_* permission that is never requested via
 	// <uses-permission>. The framework requires it as the android:permission
 	// attribute of the <service> or <receiver> being bound, so checking only
@@ -250,9 +286,9 @@ var restrictedPermissions = []restrictedPermission{
 		policy:   "SMS and Call Log permissions",
 		title:    "Restricted Call Log permission requires an approved use case",
 		detail: "Call Log permissions are restricted and need a Play-approved core use case plus a Permissions Declaration Form. " +
-			"As of the July 15, 2026 policy update, account verification by phone call is no longer a permitted use of READ_CALL_LOG, with compliance required by August 14, 2026.",
-		fix: "Drop the permission, or move verification to the Digital Credentials API or SMS Retriever API. Keep it only with an approved declaration.",
-		doc: docJul2026Policy,
+			"From January 27, 2027, account verification by phone call is no longer a permitted use of READ_CALL_LOG (reaffirmed in the October 29, 2026 policy update).",
+		fix: "Drop the permission, or move verification to the Digital Credentials API, SMS Retriever API, or SMS User Consent API. Keep it only with an approved declaration.",
+		doc: docOct2026Policy,
 	},
 	{
 		names:    []string{"android.permission.MANAGE_EXTERNAL_STORAGE"},
@@ -354,13 +390,67 @@ var restrictedPermissions = []restrictedPermission{
 		doc:      docProgramPolicy,
 	},
 	{
-		names:    []string{"android.permission.READ_CONTACTS", "android.permission.WRITE_CONTACTS"},
-		severity: sevInfo,
-		policy:   "Contact Permissions",
-		title:    "Contacts access is narrowing under the 2026 Contact Permissions policy",
-		detail:   "A Contact Permissions policy introduced in April 2026 restricts READ_CONTACTS for apps targeting API 37 and above to cases where the system Contact Picker is insufficient. Contacts also require prominent disclosure and a Data safety declaration today.",
-		fix:      "Plan a move to the system Contact Picker before targeting API 37, and confirm contacts are declared in the Data safety form.",
-		doc:      docRestrictedPerms,
+		names:        []string{"android.permission.READ_CONTACTS", "android.permission.WRITE_CONTACTS"},
+		severity:     sevInfo,
+		policy:       "Contact Permissions",
+		title:        "Contacts access narrows once the app targets API 37",
+		detail:       "From January 27, 2027, apps targeting API 37 and above may request READ_CONTACTS only when the Android Contact Picker cannot support core functionality, and must file a Play Console declaration. Contacts also require prominent disclosure and a Data safety declaration today.",
+		fix:          "Plan a move to the Android Contact Picker before targeting API 37, and confirm contacts are declared in the Data safety form.",
+		doc:          docPermsPreview,
+		maxTargetSDK: 37,
+	},
+	{
+		names:        []string{"android.permission.READ_CONTACTS"},
+		severity:     sevWarn,
+		policy:       "Contact Permissions",
+		title:        "READ_CONTACTS at targetSdk 37+ requires a Play Console declaration",
+		detail:       "Apps targeting API 37 and above may request READ_CONTACTS only when the Android Contact Picker is not sufficient for core functionality, and must submit a Play Console declaration explaining why.",
+		fix:          "Switch to the Android Contact Picker, or submit the Contacts declaration in Play Console.",
+		doc:          docPermsPreview,
+		minTargetSDK: 37,
+		deadline:     policyDeadlineJan2027,
+	},
+	{
+		names:    []string{"android.permission.MANAGE_CONTACTS"},
+		severity: sevWarn,
+		policy:   "Manage Contacts Permission",
+		title:    "MANAGE_CONTACTS requires a Play Console declaration",
+		detail:   "The October 29, 2026 policy restricts MANAGE_CONTACTS to apps whose core functionality cannot use the platform intents for adding and editing contacts (ACTION_INSERT, ACTION_EDIT). Apps targeting API 38 and above must submit a Play Console declaration.",
+		fix:      "Add and edit contacts through ACTION_INSERT / ACTION_EDIT intents, or prepare the Manage Contacts declaration.",
+		doc:      docPermsPreview,
+		deadline: policyDeadlineAug2027,
+	},
+	{
+		names:        []string{"android.permission.ACCESS_LOCAL_NETWORK"},
+		severity:     sevWarn,
+		policy:       "Local Network Permission",
+		title:        "ACCESS_LOCAL_NETWORK requires a Play Console declaration",
+		detail:       "The October 29, 2026 policy restricts ACCESS_LOCAL_NETWORK, the Android 17 local network permission, to apps whose core functionality needs it when device pickers (such as NsdManager) are insufficient. Apps targeting API 37 and above must submit a Play Console declaration.",
+		fix:          "Use a system device picker for discovering local devices, or prepare the Local Network declaration explaining why pickers do not suffice.",
+		doc:          docPermsPreview,
+		minTargetSDK: 37,
+		deadline:     policyDeadlineAug2027,
+	},
+	{
+		names:        []string{"android.permission.ACCESS_FINE_LOCATION"},
+		severity:     sevInfo,
+		policy:       "Location Permissions",
+		title:        "Precise location must be justified over coarse location",
+		detail:       "Play's Location Permissions policy (mandatory January 27, 2027) requires the minimum location scope: ACCESS_FINE_LOCATION only when ACCESS_COARSE_LOCATION cannot support the feature, justified in a Play Console declaration. Once the app targets API 37, one-time or infrequent precise requests must use the Android location button instead.",
+		fix:          "Use ACCESS_COARSE_LOCATION where approximate location works. If precise location is core, prepare the fine-location declaration.",
+		doc:          docPermsPreview,
+		maxTargetSDK: 37,
+	},
+	{
+		names:        []string{"android.permission.ACCESS_FINE_LOCATION"},
+		severity:     sevWarn,
+		policy:       "Location Permissions",
+		title:        "Fine location at targetSdk 37+ needs the location button or a declaration",
+		detail:       "Apps targeting API 37 and above must use the Android location button (declared with the onlyForLocationButton manifest flag) for one-time or infrequent precise location, and may request ACCESS_FINE_LOCATION only when neither the location button nor ACCESS_COARSE_LOCATION supports the feature, with a Play Console declaration.",
+		fix:          "Move one-time precise requests to the Android location button, use coarse location elsewhere, or prepare the fine-location declaration.",
+		doc:          docPermsPreview,
+		minTargetSDK: 37,
+		deadline:     policyDeadlineJan2027,
 	},
 }
 
@@ -371,6 +461,9 @@ func ruleRestrictedPermissions(c *ruleContext) []Finding {
 	var findings []Finding
 	for _, rp := range restrictedPermissions {
 		if rp.minTargetSDK > 0 && c.targetSDK > 0 && c.targetSDK < rp.minTargetSDK {
+			continue
+		}
+		if rp.maxTargetSDK > 0 && (c.targetSDK == 0 || c.targetSDK >= rp.maxTargetSDK) {
 			continue
 		}
 		var hit []string
@@ -388,11 +481,15 @@ func ruleRestrictedPermissions(c *ruleContext) []Finding {
 		if len(hit) == 0 {
 			continue
 		}
+		detail := fmt.Sprintf("Declared: %s. %s", strings.Join(hit, ", "), rp.detail)
+		if !rp.deadline.IsZero() {
+			detail += " " + deadlinePhrase(rp.deadline) + "."
+		}
 		findings = append(findings, Finding{
 			Severity: rp.severity,
 			Policy:   rp.policy,
 			Title:    rp.title,
-			Detail:   fmt.Sprintf("Declared: %s. %s", strings.Join(hit, ", "), rp.detail),
+			Detail:   detail,
 			Fix:      rp.fix,
 			Doc:      rp.doc,
 			File:     c.manifestFile,

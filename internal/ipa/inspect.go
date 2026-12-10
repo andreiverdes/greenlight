@@ -268,6 +268,8 @@ func (r *InspectResult) checkInfoPlist(files map[string]*zip.File, appDir string
 		r.BundleID = s
 	}
 
+	r.checkBuildSDK(m)
+
 	// Build/version numbers are required.
 	for _, rk := range []struct{ key, guideline, title string }{
 		{"CFBundleVersion", "2.1", "Missing CFBundleVersion (build number)"},
@@ -335,6 +337,65 @@ func (r *InspectResult) checkInfoPlist(files map[string]*zip.File, appDir string
 			})
 		}
 	}
+}
+
+// minUploadSDKMajor is the SDK App Store Connect has required for uploads
+// since April 28, 2026: iOS 26 (and the matching iPadOS, tvOS, visionOS and
+// watchOS 26 SDKs), built with Xcode 26 or later.
+const minUploadSDKMajor = 26
+
+// checkBuildSDK enforces the upload SDK minimum from the DT* keys Xcode stamps
+// into every built Info.plist. App Store Connect rejects an older SDK at upload
+// (ITMS-90725), before App Review ever sees the build.
+func (r *InspectResult) checkBuildSDK(m map[string]interface{}) {
+	sdkName := stringValue(m, "DTSDKName")             // e.g. "iphoneos26.0"
+	platformVer := stringValue(m, "DTPlatformVersion") // e.g. "26.0"
+	xcode := stringValue(m, "DTXcode")                 // e.g. "2600"
+
+	raw := platformVer
+	if raw == "" {
+		raw = strings.TrimLeft(sdkName, "abcdefghijklmnopqrstuvwxyz")
+	}
+	major, ok := leadingInt(raw)
+	if !ok {
+		r.Findings = append(r.Findings, Finding{
+			Severity: "INFO",
+			Title:    "Build SDK could not be determined",
+			Detail:   "Info.plist has no readable DTSDKName or DTPlatformVersion, so the iOS 26 SDK upload requirement could not be checked. Xcode writes these keys into every archive it builds.",
+			Fix:      "Archive the app with Xcode 26 or later and inspect the exported IPA.",
+		})
+		return
+	}
+	if major >= minUploadSDKMajor {
+		return
+	}
+	built := sdkName
+	if built == "" {
+		built = "SDK " + platformVer
+	}
+	if xcode != "" {
+		built += " (DTXcode " + xcode + ")"
+	}
+	r.Findings = append(r.Findings, Finding{
+		Severity: "CRITICAL",
+		Title:    fmt.Sprintf("Built with the %d SDK; App Store Connect requires the %d SDK", major, minUploadSDKMajor),
+		Detail: fmt.Sprintf("This build was produced with %s. Since April 28, 2026, apps uploaded to App Store Connect must be built with the iOS %d SDK (Xcode %d) or later, so the upload is rejected (ITMS-90725) before review.",
+			built, minUploadSDKMajor, minUploadSDKMajor),
+		Fix: fmt.Sprintf("Rebuild and archive with Xcode %d or later. The deployment target can stay lower; only the SDK the app is built against must be %d.", minUploadSDKMajor, minUploadSDKMajor),
+	})
+}
+
+// leadingInt parses the integer at the start of s ("26.0" -> 26).
+func leadingInt(s string) (int, bool) {
+	n, digits := 0, 0
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			break
+		}
+		n = n*10 + int(c-'0')
+		digits++
+	}
+	return n, digits > 0
 }
 
 func (r *InspectResult) checkPrivacyManifest(files map[string]*zip.File, appDir string) {

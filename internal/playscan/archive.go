@@ -2,11 +2,14 @@ package playscan
 
 import (
 	"archive/zip"
-	"debug/elf"
+	"bufio"
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -61,6 +64,16 @@ func ScanArchive(archivePath string) (*ScanResult, error) {
 		Findings:     []Finding{},
 	}
 
+	// A built archive carries no Gradle state, but the Play Billing Library
+	// leaves its version behind in the packaged files. That covers apps that
+	// get billing transitively through a plugin (Flutter's in_app_purchase,
+	// React Native IAP), whose own Gradle files never name it.
+	gradle := &GradleInfo{}
+	billing := readArchiveBilling(&zr.Reader, kind)
+	if billing.major > 0 {
+		gradle.BillingVersion, gradle.BillingVersionRaw, gradle.BillingFile = billing.major, billing.raw, billing.file
+	}
+
 	var manifest *Manifest
 	if manifestEntry != "" {
 		data, err := readZipEntry(&zr.Reader, manifestEntry)
@@ -96,21 +109,38 @@ func ScanArchive(archivePath string) (*ScanResult, error) {
 
 		ctx := &ruleContext{
 			manifest: manifest,
-			// A built archive carries no Gradle state, so rules that read it
-			// cannot fire here. That is a coverage gap rather than a pass, and
+			// Rules reading the rest of the Gradle model cannot fire here.
+			// That is a coverage gap rather than a pass, and
 			// gradleOnlyCoverageFinding below says so instead of staying silent.
-			gradle:       &GradleInfo{},
+			gradle:       gradle,
 			targetSDK:    result.TargetSDK,
 			manifestFile: manifestEntry,
 		}
 		for _, rule := range allRules() {
 			result.Findings = append(result.Findings, rule(ctx)...)
 		}
+	} else {
+		// The billing check reads no manifest, so it still runs.
+		result.Findings = append(result.Findings, rulePlayBillingVersion(&ruleContext{gradle: gradle})...)
+	}
+
+	if billing.major == 0 && billing.evidence != "" {
+		result.Findings = append(result.Findings, Finding{
+			Severity: sevWarn,
+			Policy:   "Play Billing Library",
+			Title:    "Play Billing Library is bundled but its version could not be read",
+			Detail: "The archive contains Play Billing Library code (" + billing.evidence + ") but no billing.properties or " +
+				"META-INF/com.android.billingclient_billing.version naming its version, so the support window could not be checked. " +
+				fmt.Sprintf("Versions 7 and below can no longer be published, and version 8 loses support on %s.", billing8Deadline.Format("January 2, 2006")),
+			Fix:  fmt.Sprintf("Confirm the resolved com.android.billingclient:billing version (./gradlew :app:dependencies, or the in_app_purchase_android / IAP plugin's changelog) is %d or higher.", currentBillingMajor),
+			Doc:  docBillingDeprecat,
+			File: billing.file,
+		})
 	}
 
 	// The Gradle-only gap exists whether or not the manifest decoded, so this
 	// sits outside the block above.
-	result.Findings = append(result.Findings, gradleOnlyCoverageFinding(archivePath))
+	result.Findings = append(result.Findings, gradleOnlyCoverageFinding(archivePath, billing.found()))
 
 	libs := collectNativeLibs(&zr.Reader, kind)
 	result.NativeLibCount = len(libs)
@@ -128,20 +158,126 @@ func ScanArchive(archivePath string) (*ScanResult, error) {
 }
 
 // gradleOnlyCoverageFinding names the checks an artifact scan cannot perform.
-// Play Billing version, ads-SDK detection, and auth-SDK detection all read the
-// Gradle model, which a built archive does not carry. Reporting the gap keeps a
-// clean artifact scan from reading as a clean scan of everything.
-func gradleOnlyCoverageFinding(archivePath string) Finding {
+// Ads-SDK and auth-SDK detection read the Gradle model, which a built archive
+// does not carry. The Play Billing version is read from the archive when the
+// library left a version file or code behind; otherwise it joins the gap.
+// Reporting the gap keeps a clean artifact scan from reading as a clean scan
+// of everything.
+func gradleOnlyCoverageFinding(archivePath string, billingCovered bool) Finding {
+	skipped := "ads-SDK detection (the AD_ID permission check) and auth-SDK detection (the account-deletion requirement)"
+	if !billingCovered {
+		skipped = "Play Billing Library version (the archive has no billing.properties or billing version file), " + skipped
+	}
 	return Finding{
 		Severity: sevInfo,
 		Policy:   "Scan coverage",
 		Title:    "Dependency-based checks were skipped for this artifact",
-		Detail: "A built archive carries no Gradle state, so these source-only checks did not run: " +
-			"Play Billing Library version, ads-SDK detection (the AD_ID permission check), and auth-SDK detection " +
-			"(the account-deletion requirement). Manifest, permission, and native code checks all ran normally.",
+		Detail: "A built archive carries no Gradle state, so these source-only checks did not run: " + skipped +
+			". Manifest, permission, and native code checks all ran normally.",
 		Fix:  "Run `greenlight playscan .` against the project source as well. The two scans are complementary: source sees dependencies, the artifact sees the merged manifest.",
 		File: archivePath,
 	}
+}
+
+// archiveBilling is what a built archive reveals about the Play Billing Library.
+type archiveBilling struct {
+	major int
+	raw   string
+	// file is the entry the version (or the evidence) came from.
+	file string
+	// evidence describes billing code found without a version file.
+	evidence string
+}
+
+func (b archiveBilling) found() bool { return b.major > 0 || b.evidence != "" }
+
+// billingVersionEntries lists where the Play Billing Library records its
+// version in a build, in order of preference. AGP copies java resources into
+// the APK root, which an AAB keeps under base/root/. billing.properties
+// ("version=7.1.1") is what real builds carry; the META-INF version file is
+// the AndroidX convention, kept as a fallback.
+var billingVersionEntries = map[ArchiveKind][]string{
+	KindAPK: {"billing.properties", "META-INF/com.android.billingclient_billing.version"},
+	KindAAB: {"base/root/billing.properties", "base/root/META-INF/com.android.billingclient_billing.version"},
+}
+
+// readArchiveBilling finds the bundled Play Billing Library version. Without a
+// version file it falls back to evidence that the library is present at all:
+// its resources, or its classes in the dex files.
+func readArchiveBilling(zr *zip.Reader, kind ArchiveKind) archiveBilling {
+	for _, name := range billingVersionEntries[kind] {
+		data, err := readZipEntry(zr, name)
+		if err != nil {
+			continue
+		}
+		raw := parseBillingVersionFile(name, data)
+		if major, err := strconv.Atoi(strings.SplitN(raw, ".", 2)[0]); err == nil && major > 0 {
+			return archiveBilling{major: major, raw: raw, file: name}
+		}
+	}
+
+	for _, f := range zr.File {
+		if strings.Contains(f.Name, "res/") && strings.HasPrefix(path.Base(f.Name), "com_android_billingclient_") {
+			return archiveBilling{evidence: "resource " + f.Name, file: f.Name}
+		}
+	}
+	// Dex files are decompressed in full to search them, so a shared budget
+	// keeps a crafted archive from inflating without bound.
+	needle := []byte("Lcom/android/billingclient/")
+	budget := int64(dexReadBudget)
+	for _, f := range zr.File {
+		if budget <= 0 {
+			break
+		}
+		if !isDexEntry(f.Name, kind) {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, budget))
+		rc.Close()
+		budget -= int64(len(data))
+		if err == nil && bytes.Contains(data, needle) {
+			return archiveBilling{evidence: "com.android.billingclient classes in " + f.Name, file: f.Name}
+		}
+	}
+	return archiveBilling{}
+}
+
+// dexReadBudget caps the decompressed dex bytes searched for billing classes.
+// A large multidex app is well under it.
+const dexReadBudget = 256 << 20
+
+// parseBillingVersionFile extracts the version string. billing.properties is a
+// properties file with a version= line; the META-INF file holds the bare
+// version.
+func parseBillingVersionFile(name string, data []byte) string {
+	if path.Ext(name) != ".properties" {
+		return strings.TrimSpace(string(data))
+	}
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		key, value, ok := strings.Cut(sc.Text(), "=")
+		if ok && strings.TrimSpace(key) == "version" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+// isDexEntry reports whether name is a dex file: classes*.dex at the APK root,
+// or <module>/dex/classes*.dex in a bundle.
+func isDexEntry(name string, kind ArchiveKind) bool {
+	if !strings.HasSuffix(name, ".dex") || !strings.HasPrefix(path.Base(name), "classes") {
+		return false
+	}
+	if kind == KindAAB {
+		parts := strings.Split(name, "/")
+		return len(parts) == 3 && parts[1] == "dex"
+	}
+	return !strings.Contains(name, "/")
 }
 
 // abi64For maps each 32-bit ABI Play recognises to the 64-bit ABI that must
@@ -254,6 +390,15 @@ func readZipEntry(zr *zip.Reader, name string) ([]byte, error) {
 	return nil, fmt.Errorf("entry not found: %s", name)
 }
 
+// elfHeaderWindow is how much of each library is read: the ELF header and the
+// program header table, which is all the alignment checks need. Linkers place
+// the program headers right after the 64-byte ELF header.
+const elfHeaderWindow = 64 << 10
+
+// nativeReadBudget caps the decompressed bytes read across every library, so a
+// crafted archive with many entries cannot make the scan inflate gigabytes.
+const nativeReadBudget = 64 << 20
+
 // collectNativeLibs finds every packaged .so and reads what the alignment
 // checks need. Both archive layouts are handled.
 //
@@ -262,6 +407,7 @@ func readZipEntry(zr *zip.Reader, name string) ([]byte, error) {
 // scanning only base/ misses native code that ships in a feature module.
 func collectNativeLibs(zr *zip.Reader, kind ArchiveKind) []nativeLib {
 	var libs []nativeLib
+	budget := nativeReadBudget
 	for _, f := range zr.File {
 		if !strings.HasSuffix(f.Name, ".so") {
 			continue
@@ -278,6 +424,11 @@ func collectNativeLibs(zr *zip.Reader, kind ArchiveKind) []nativeLib {
 		if off, err := f.DataOffset(); err == nil {
 			lib.ZipOffset = off
 		}
+		if budget <= 0 {
+			lib.ParseErr = fmt.Errorf("skipped: native library read budget of %d bytes exhausted", nativeReadBudget)
+			libs = append(libs, lib)
+			continue
+		}
 
 		rc, err := f.Open()
 		if err != nil {
@@ -285,8 +436,9 @@ func collectNativeLibs(zr *zip.Reader, kind ArchiveKind) []nativeLib {
 			libs = append(libs, lib)
 			continue
 		}
-		data, err := io.ReadAll(io.LimitReader(rc, 256<<20))
+		data, err := io.ReadAll(io.LimitReader(rc, int64(min(elfHeaderWindow, budget))))
 		rc.Close()
+		budget -= len(data)
 		if err != nil {
 			lib.ParseErr = err
 			libs = append(libs, lib)
@@ -330,24 +482,86 @@ func abiFromPath(name, prefix string) string {
 	return path.Dir(rest)
 }
 
+// ELF program header types the 16 KB checks read.
+const (
+	ptLoad      = 1
+	ptGNURelro  = 0x6474e552
+	elfClass32  = 1
+	elfClass64  = 2
+	elfDataLSB  = 1
+	elfDataMSB  = 2
+	elfIdentLen = 16
+)
+
 // readELFAlignment records the minimum LOAD segment alignment and whether the
-// library has GNU_RELRO, both of which the 16 KB requirement depends on.
+// library has GNU_RELRO, both of which the 16 KB requirement depends on. It
+// parses only the ELF header and program header table from data, the start of
+// the file, so the rest of the library never has to be decompressed.
 func readELFAlignment(lib *nativeLib, data []byte) {
-	f, err := elf.NewFile(newByteReaderAt(data))
-	if err != nil {
-		lib.ParseErr = err
+	if len(data) < elfIdentLen || string(data[:4]) != "\x7fELF" {
+		lib.ParseErr = fmt.Errorf("not an ELF file")
 		return
 	}
-	defer f.Close()
+	var bo binary.ByteOrder
+	switch data[5] {
+	case elfDataLSB:
+		bo = binary.LittleEndian
+	case elfDataMSB:
+		bo = binary.BigEndian
+	default:
+		lib.ParseErr = fmt.Errorf("unknown ELF data encoding %d", data[5])
+		return
+	}
+
+	// Offsets of e_phoff, e_phentsize, e_phnum and, within a program header,
+	// p_align, for each ELF class.
+	var phoff uint64
+	var phentsize, phnum, alignOff, minEntSize int
+	switch data[4] {
+	case elfClass64:
+		if len(data) < 64 {
+			lib.ParseErr = fmt.Errorf("truncated ELF header")
+			return
+		}
+		phoff = bo.Uint64(data[32:40])
+		phentsize, phnum = int(bo.Uint16(data[54:56])), int(bo.Uint16(data[56:58]))
+		alignOff, minEntSize = 48, 56
+	case elfClass32:
+		if len(data) < 52 {
+			lib.ParseErr = fmt.Errorf("truncated ELF header")
+			return
+		}
+		phoff = uint64(bo.Uint32(data[28:32]))
+		phentsize, phnum = int(bo.Uint16(data[42:44])), int(bo.Uint16(data[44:46]))
+		alignOff, minEntSize = 28, 32
+	default:
+		lib.ParseErr = fmt.Errorf("unknown ELF class %d", data[4])
+		return
+	}
+	if phentsize < minEntSize {
+		lib.ParseErr = fmt.Errorf("ELF program header size %d too small", phentsize)
+		return
+	}
+	if phoff > uint64(len(data)) || uint64(phnum*phentsize) > uint64(len(data))-phoff {
+		lib.ParseErr = fmt.Errorf("ELF program headers lie outside the first %d bytes", len(data))
+		return
+	}
 
 	var minAlign uint64
-	for _, p := range f.Progs {
-		switch p.Type {
-		case elf.PT_LOAD:
-			if minAlign == 0 || p.Align < minAlign {
-				minAlign = p.Align
+	for i := range phnum {
+		ph := data[int(phoff)+i*phentsize:]
+		var align uint64
+		if data[4] == elfClass64 {
+			align = bo.Uint64(ph[alignOff : alignOff+8])
+		} else {
+			align = uint64(bo.Uint32(ph[alignOff : alignOff+4]))
+		}
+		switch bo.Uint32(ph[0:4]) {
+		case ptLoad:
+			if minAlign == 0 || align < minAlign {
+				minAlign = align
 			}
-		case elf.PT_GNU_RELRO:
+		case ptGNURelro:
 			lib.HasRelro = true
 		}
 	}
@@ -452,20 +666,4 @@ func truncateList(items []string, max int) []string {
 	}
 	out := append([]string{}, items[:max]...)
 	return append(out, fmt.Sprintf("and %d more", len(items)-max))
-}
-
-// byteReaderAt adapts a byte slice to io.ReaderAt for debug/elf.
-type byteReaderAt struct{ b []byte }
-
-func newByteReaderAt(b []byte) *byteReaderAt { return &byteReaderAt{b: b} }
-
-func (r *byteReaderAt) ReadAt(p []byte, off int64) (int, error) {
-	if off < 0 || off >= int64(len(r.b)) {
-		return 0, io.EOF
-	}
-	n := copy(p, r.b[off:])
-	if n < len(p) {
-		return n, io.EOF
-	}
-	return n, nil
 }

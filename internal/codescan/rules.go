@@ -39,14 +39,15 @@ func AllRules() []Rule {
 				regexp.MustCompile(`(?i)AKIA[0-9A-Z]{16}`),    // AWS access key
 				regexp.MustCompile(`(?i)ghp_[a-zA-Z0-9]{36}`), // GitHub token
 			},
+			maskMatch: true,
 		},
 		&PatternRule{
 			id:        "external-payment-digital",
 			title:     "External payment for potentially digital goods",
 			guideline: "3.1.1",
 			severity:  SeverityCritical,
-			detail:    "Using Stripe/PayPal/external payments for digital goods violates IAP requirements. Physical goods are OK.",
-			fix:       "Use StoreKit/IAP for digital goods. External payment is only allowed for physical goods and services.",
+			detail:    "Using Stripe/PayPal/external payments for digital goods violates the IAP requirement of 3.1.1. Physical goods and services are OK. Under 3.1.1(a) an app may link to a permitted destination for digital purchases only with a StoreKit External Purchase Link Entitlement (which now also covers the former Music Streaming Services Entitlement) in the storefronts it covers; United States storefront apps need no entitlement for buttons or links.",
+			fix:       "Use StoreKit/IAP for digital goods. If you link out for digital purchases, hold the StoreKit External Purchase Link Entitlement for each storefront, link only to the destination it permits, or limit the link to the US storefront. External payment without that is only allowed for physical goods and services.",
 			languages: []string{"swift", "objc", "typescript", "javascript"},
 			patterns: []*regexp.Regexp{
 				regexp.MustCompile(`(?i)stripe.*payment.*intent`),
@@ -75,13 +76,29 @@ func AllRules() []Rule {
 			title:     "Dynamic code execution detected",
 			guideline: "2.5.2",
 			severity:  SeverityCritical,
-			detail:    "Apps may not download, install, or execute code that changes app behavior.",
+			detail:    "Apps may not download, install, or execute code that introduces or changes features or functionality (2.5.2). Code that switches on functionality App Review never saw is also a hidden-feature violation under 2.5.19.",
 			fix:       "Remove dynamic code execution. Use native APIs instead.",
 			languages: []string{"swift", "objc"},
 			patterns: []*regexp.Regexp{
 				regexp.MustCompile(`JSContext\s*\(\s*\).*evaluateScript`),
 				regexp.MustCompile(`dlopen\s*\(`),
 				regexp.MustCompile(`NSBundle.*load\b`),
+			},
+		},
+		&PatternRule{
+			id:        "review-detection",
+			title:     "Code that detects App Review",
+			guideline: "2.5.19",
+			severity:  SeverityHigh,
+			detail:    "A flag or check that singles out App Review is the classic way to ship a hidden or dormant feature: the app behaves one way for the reviewer and another for customers. Guideline 2.5.19 (October 2026, formerly part of 2.3.1) prohibits hidden, dormant, or undocumented features and treats hiding them as grounds for removal and account termination.",
+			fix:       "Remove the review-specific branch so the reviewed build behaves exactly like the shipped one. Describe every feature in the Notes for Review, and use a demo account for gated content instead of detecting the reviewer.",
+			languages: []string{"swift", "objc", "typescript", "javascript"},
+			patterns: []*regexp.Regexp{
+				// isAppReview, duringAppleReview, bypassStoreReview. "in" is
+				// deliberately absent: inAppReview is the rating-prompt API.
+				regexp.MustCompile(`(?i)\b(is|hide|hidden|during|for|skip|bypass)_?(app|apple|app_?store|store)_?review(er|ing)?\b`),
+				// appReviewMode, apple_review_build, storeReviewerCheck
+				regexp.MustCompile(`(?i)\b(app|apple|app_?store)_?review(er)?_?(mode|build|check|flag|period|bypass)\b`),
 			},
 		},
 
@@ -325,6 +342,7 @@ type PatternRule struct {
 	countThreshold     int              // Only report if count exceeds this
 	firstMatchOnly     bool             // Project-level fact: cap to one per file; scanner collapses to one per project
 	codeOnly           bool             // Strip string literals + comments before matching (for rules that must not fire on text)
+	maskMatch          bool             // The match is a secret: redact it in Code so reports don't re-leak it
 }
 
 func (r *PatternRule) RuleID() string { return r.id }
@@ -389,6 +407,14 @@ func (r *PatternRule) Check(fc FileContext) []Finding {
 				if suppressedByIgnore(fc.Lines, lineNum, r.id) {
 					break
 				}
+				code := line
+				if r.maskMatch {
+					// Redact every secret on the line, across all of the rule's
+					// patterns, not just the one that matched first.
+					for _, p := range r.patterns {
+						code = p.ReplaceAllStringFunc(code, maskSecret)
+					}
+				}
 				findings = append(findings, Finding{
 					Severity:  r.severity,
 					Guideline: r.guideline,
@@ -397,7 +423,7 @@ func (r *PatternRule) Check(fc FileContext) []Finding {
 					Fix:       r.fix,
 					File:      fc.RelPath,
 					Line:      lineNum + 1,
-					Code:      strings.TrimSpace(line),
+					Code:      strings.TrimSpace(code),
 				})
 				break // One finding per line per rule
 			}
@@ -416,6 +442,17 @@ func (r *PatternRule) Check(fc FileContext) []Finding {
 	}
 
 	return findings
+}
+
+// maskSecret keeps at most four leading characters of a matched secret, enough
+// to recognise which key it is, and replaces the rest so the report itself
+// (terminal, JSON, SARIF uploaded to CI) does not leak the credential.
+func maskSecret(s string) string {
+	r := []rune(s)
+	if len(r) > 4 {
+		r = r[:4]
+	}
+	return string(r) + "****"
 }
 
 // stripStringsAndComments blanks out the contents of "..."/'...' string literals

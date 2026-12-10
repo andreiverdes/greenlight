@@ -21,9 +21,13 @@ var authCmd = &cobra.Command{
 
 var authLoginCmd = &cobra.Command{
 	Use:   "login",
-	Short: "Log in with your Apple ID (recommended)",
+	Short: "Log in with your Apple ID (prefer 'auth setup' with an API key)",
 	Long: `Sign in with your Apple ID and password, just like you would
 on the App Store Connect website. Supports two-factor authentication.
+
+Prefer 'greenlight auth setup' with an App Store Connect API key: a key is
+scoped to a role you choose and can be revoked on its own, while an Apple ID
+session carries everything your account can do.
 
 Your credentials are only sent to Apple — never stored or sent anywhere else.
 The session is saved locally at ~/.greenlight/config.json.`,
@@ -32,12 +36,18 @@ The session is saved locally at ~/.greenlight/config.json.`,
 
 var authSetupCmd = &cobra.Command{
 	Use:   "setup",
-	Short: "Configure with App Store Connect API key (advanced)",
+	Short: "Configure with an App Store Connect API key (recommended)",
 	Long: `Set up authentication using an App Store Connect API key.
+
+greenlight only reads from App Store Connect (app info, versions, localizations,
+screenshots, builds, TestFlight groups, territories, and prices), so give the key
+the least role that can read those. Start with "Developer"; if 'greenlight scan'
+reports permission errors for pricing or availability, use "App Manager". Never
+use an "Admin" key.
 
 You need an API key from App Store Connect:
   1. Go to App Store Connect → Users and Access → Integrations → Keys
-  2. Generate a new key with "App Manager" or higher access
+  2. Generate a new key with the role above
   3. Download the .p8 private key file
   4. Note the Key ID and Issuer ID`,
 	RunE: runAuthSetup,
@@ -221,7 +231,7 @@ func runAuthStatus(cmd *cobra.Command, args []string) error {
 	cfg, err := config.Load()
 	if err != nil {
 		fmt.Println("\n  Not authenticated.")
-		fmt.Println("  Run 'greenlight auth login' (Apple ID) or 'greenlight auth setup' (API key).")
+		fmt.Println("  Run 'greenlight auth setup' (API key, recommended) or 'greenlight auth login' (Apple ID).")
 		return nil
 	}
 

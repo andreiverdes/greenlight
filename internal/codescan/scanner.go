@@ -171,6 +171,12 @@ func (s *Scanner) collectFiles() ([]FileContext, error) {
 			}
 			return nil
 		}
+		// Walk reports symlinks via Lstat. Reading through one could pull in a
+		// file outside the project (an SSH key, a credentials file) and echo it
+		// into a finding's code snippet, so they are skipped.
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
 
 		lang := detectLanguage(path)
 		if lang == "" {

@@ -150,3 +150,50 @@ func TestInspectParsesXMLPlistAndReportsMissingIcon(t *testing.T) {
 		t.Errorf("expected missing privacy manifest finding; got %v", titles(res))
 	}
 }
+
+// App Store Connect rejects uploads built against an SDK older than iOS 26.
+func TestInspectBuildSDKMinimum(t *testing.T) {
+	cases := []struct {
+		name  string
+		keys  map[string]interface{}
+		title string // "" means no SDK finding
+		sev   string
+	}{
+		{"iOS 18 SDK is blocked", map[string]interface{}{"DTSDKName": "iphoneos18.5", "DTPlatformVersion": "18.5", "DTXcode": "1640"}, "Built with the 18 SDK", "CRITICAL"},
+		{"iOS 26 SDK passes", map[string]interface{}{"DTSDKName": "iphoneos26.0", "DTPlatformVersion": "26.0"}, "", ""},
+		{"SDK name alone is enough", map[string]interface{}{"DTSDKName": "iphoneos17.0"}, "Built with the 17 SDK", "CRITICAL"},
+		{"missing keys are reported, not passed", map[string]interface{}{}, "Build SDK could not be determined", "INFO"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			info := map[string]interface{}{
+				"CFBundleIdentifier": "com.example.sdk", "CFBundleName": "SDK",
+				"CFBundleVersion": "1", "CFBundleShortVersionString": "1.0",
+			}
+			for k, v := range tc.keys {
+				info[k] = v
+			}
+			res, err := Inspect(buildIPA(t, map[string][]byte{
+				"Payload/SDK.app/Info.plist": marshalPlist(t, info, plist.BinaryFormat),
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var found *Finding
+			for i, f := range res.Findings {
+				if strings.Contains(f.Title, "SDK") && !strings.Contains(f.Title, "Framework") {
+					found = &res.Findings[i]
+				}
+			}
+			if tc.title == "" {
+				if found != nil {
+					t.Errorf("unexpected SDK finding %q", found.Title)
+				}
+				return
+			}
+			if found == nil || !strings.Contains(found.Title, tc.title) || found.Severity != tc.sev {
+				t.Errorf("want %s %q, got %+v", tc.sev, tc.title, found)
+			}
+		})
+	}
+}
