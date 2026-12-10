@@ -1174,3 +1174,59 @@ func TestOct2026PermissionPolicies(t *testing.T) {
 		})
 	}
 }
+
+// A Flutter app sets targetSdk = flutter.targetSdkVersion, which the source
+// scan cannot resolve. An unknown target must not trip a policy that binds only
+// from API 37: the unknown is reported once, and the permission still surfaces
+// at the advisory level the current requirement implies.
+func TestUnknownTargetSDKSkipsAPI37Policies(t *testing.T) {
+	freezeClock(t, time.Date(2026, time.December, 10, 0, 0, 0, 0, time.UTC))
+	files := map[string]string{
+		"android/app/build.gradle": "android { defaultConfig { targetSdk = flutter.targetSdkVersion } }",
+		"android/app/src/main/AndroidManifest.xml": manifestHeader + `
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <application />
+</manifest>`,
+	}
+	root := writeProject(t, files)
+
+	res, err := Scan(root)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if res.TargetSDK != 0 {
+		t.Fatalf("TargetSDK = %d, want unresolved", res.TargetSDK)
+	}
+	if f := findByTitle(res.Findings, "Could not determine targetSdk"); f == nil || f.Rule != "play-target-sdk-unknown" {
+		t.Errorf("the unknown targetSdk must be reported once, got %+v", f)
+	}
+	for _, f := range res.Findings {
+		if f.Severity != sevInfo && (f.Policy == "Location Permissions" || f.Policy == "Contact Permissions" || f.Policy == "Local Network Permission") {
+			t.Errorf("API 37+ policy fired on an unknown targetSdk: %s (%s)", f.Title, f.Severity)
+		}
+	}
+	if f := findByTitle(res.Findings, "Precise location must be justified over coarse location"); f == nil {
+		t.Error("fine location should still surface at the advisory level")
+	}
+
+	// The built artifact's targetSdk fills the gap: no unknown, no API 37 rules.
+	res, err = ScanWithTargetSDK(root, 36)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if res.TargetSDK != 36 || findByPolicy(res.Findings, "Target API level") != nil {
+		t.Errorf("with the artifact's targetSdk 36: TargetSDK=%d, target finding=%+v", res.TargetSDK, findByPolicy(res.Findings, "Target API level"))
+	}
+
+	// A resolvable source value wins over the fallback.
+	files["android/app/build.gradle"] = "android { defaultConfig { targetSdk = 37 } }"
+	res, err = ScanWithTargetSDK(writeProject(t, files), 36)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if res.TargetSDK != 37 || findByTitle(res.Findings, "Fine location at targetSdk 37+ needs the location button or a declaration") == nil {
+		t.Errorf("source targetSdk 37 must win and bind the API 37 rules; TargetSDK=%d", res.TargetSDK)
+	}
+}

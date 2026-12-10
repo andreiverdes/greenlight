@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/RevylAI/greenlight/internal/preflight"
@@ -87,5 +88,28 @@ func TestVerifyPlatformFollowsProject(t *testing.T) {
 	// An empty or iOS project keeps the previous default.
 	if got := verifyPlatformFor(t.TempDir(), ""); got != "ios" {
 		t.Errorf("unrecognised project: platform = %q, want ios", got)
+	}
+}
+
+// The footer's per-scanner breakdown counts every scanner that ran, Play
+// included, so its numbers add up to the total.
+func TestPreflightFooterCountsEveryScanner(t *testing.T) {
+	out, err := os.CreateTemp(t.TempDir(), "footer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	result := &preflight.Result{Findings: []preflight.Finding{
+		{Source: "codescan"}, {Source: "playscan"}, {Source: "playscan"}, {Source: "ipa"},
+	}}
+	result.Summary.Total = len(result.Findings)
+	printPreflightFooter(out, result)
+
+	data, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "codescan: 1  playscan: 2  ipa: 1") {
+		t.Errorf("by-scanner line is missing playscan:\n%s", data)
 	}
 }

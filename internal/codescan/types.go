@@ -36,6 +36,9 @@ func (s Severity) MarshalJSON() ([]byte, error) {
 
 // Finding is a single issue found in code.
 type Finding struct {
+	// Rule is the id of the rule that produced the finding, the key
+	// .greenlight.yml uses to tune it.
+	Rule      string   `json:"rule,omitempty"`
 	Severity  Severity `json:"severity"`
 	Guideline string   `json:"guideline"`
 	Title     string   `json:"title"`

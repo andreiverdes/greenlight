@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/RevylAI/greenlight/internal/ruleid"
 )
 
 // skipDirs are never walked when looking for Android sources. Build outputs in
@@ -53,6 +55,14 @@ func Detect(root string) bool {
 // A directory with no Android sources is not an error; it returns a result with
 // no manifest and no findings, so the caller can run this unconditionally.
 func Scan(root string) (*ScanResult, error) {
+	return ScanWithTargetSDK(root, 0)
+}
+
+// ScanWithTargetSDK is Scan with a fallback targetSdk, used when the source
+// sets it to something the scan cannot resolve to an integer (Flutter's
+// flutter.targetSdkVersion, a version catalog alias). Preflight passes the
+// value from the built APK or AAB, which is what actually ships. 0 means none.
+func ScanWithTargetSDK(root string, fallbackTargetSDK int) (*ScanResult, error) {
 	// Findings starts non-nil so a clean scan serializes as [] rather than
 	// null, which consumers parsing the JSON should not have to special-case.
 	result := &ScanResult{ProjectPath: root, Findings: []Finding{}}
@@ -89,6 +99,7 @@ func Scan(root string) (*ScanResult, error) {
 			result.Findings = append(result.Findings, Finding{
 				Severity: sevWarn,
 				Policy:   "Scan coverage",
+				Rule:     ruleid.PlayManifestUnreadable,
 				Title:    "AndroidManifest.xml could not be parsed",
 				Detail:   "The manifest is not well-formed XML, so manifest-based policy checks were skipped: " + err.Error(),
 				Fix:      "Fix the XML syntax error, then re-run the scan.",
@@ -120,6 +131,9 @@ func Scan(root string) (*ScanResult, error) {
 		if result.MinSDK == 0 {
 			result.MinSDK = parseSDKInt(manifest.UsesSDK.MinSDKVersion)
 		}
+	}
+	if result.TargetSDK == 0 {
+		result.TargetSDK = fallbackTargetSDK
 	}
 
 	ctx := &ruleContext{

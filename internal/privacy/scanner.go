@@ -6,11 +6,19 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+
+	"github.com/RevylAI/greenlight/internal/adid"
+	"github.com/RevylAI/greenlight/internal/ruleid"
+	"github.com/RevylAI/greenlight/internal/srcwalk"
 )
 
 // Finding from privacy scan.
 type Finding struct {
+	// Rule is the stable check id (see package ruleid) that .greenlight.yml
+	// uses to disable or re-grade the check.
+	Rule      string `json:"rule,omitempty"`
 	Severity  string `json:"severity"`
 	Guideline string `json:"guideline,omitempty"`
 	Title     string `json:"title"`
@@ -113,6 +121,10 @@ var trackingSDKPatterns = []struct {
 	{regexp.MustCompile(`(?i)(ironSource|IronSource)`), "ironSource"},
 }
 
+// attPattern matches an App Tracking Transparency implementation, including
+// the Flutter and Expo plugins that wrap it.
+var attPattern = regexp.MustCompile(`(?i)(ATTrackingManager|requestTrackingAuthorization|AppTrackingTransparency|app_tracking_transparency|expo-tracking-transparency)`)
+
 // Scan runs the privacy analysis on a project directory.
 func Scan(projectPath string) (*ScanResult, error) {
 	result := &ScanResult{
@@ -127,6 +139,7 @@ func Scan(projectPath string) (*ScanResult, error) {
 		result.DeclaredAPIs = parsePrivacyManifest(privacyContent)
 	} else {
 		result.Findings = append(result.Findings, Finding{
+			Rule:      ruleid.PrivacyManifestMissing,
 			Severity:  "CRITICAL",
 			Guideline: "5.1.1",
 			Title:     "No PrivacyInfo.xcprivacy found in project",
@@ -139,16 +152,11 @@ func Scan(projectPath string) (*ScanResult, error) {
 	detectedAPIs := make(map[string][]FileHit)
 	trackingSDKsFound := make(map[string]bool)
 	hasATT := false
-
-	skipDirs := map[string]bool{
-		"node_modules": true, ".git": true, "Pods": true,
-		"build": true, "dist": true, ".expo": true,
-		"DerivedData": true, "vendor": true,
-	}
+	adIDInSource := false
 
 	filepath.Walk(projectPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
-			if info != nil && info.IsDir() && skipDirs[info.Name()] {
+			if info != nil && info.IsDir() && path != projectPath && srcwalk.SkipDir(info.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -161,7 +169,7 @@ func Scan(projectPath string) (*ScanResult, error) {
 		}
 
 		lang := detectLang(path)
-		if lang == "" {
+		if lang == "" || srcwalk.IsGenerated(info.Name()) {
 			return nil
 		}
 
@@ -171,16 +179,21 @@ func Scan(projectPath string) (*ScanResult, error) {
 			return nil
 		}
 
-		fullContent := strings.Join(lines, "\n")
+		// SDK and ATT signals are read from code, not comments: a note like
+		// "add Google Ads later" is not an ads SDK.
+		code := codeLines(lines)
 
 		// Check for ATT implementation
-		if regexp.MustCompile(`(?i)(ATTrackingManager|requestTrackingAuthorization|AppTrackingTransparency|expo-tracking-transparency)`).MatchString(fullContent) {
+		if attPattern.MatchString(code) {
 			hasATT = true
+		}
+		if adid.UsagePattern.MatchString(code) {
+			adIDInSource = true
 		}
 
 		// Check for tracking SDKs
 		for _, sdk := range trackingSDKPatterns {
-			if sdk.Pattern.MatchString(fullContent) {
+			if sdk.Pattern.MatchString(code) {
 				trackingSDKsFound[sdk.Name] = true
 			}
 		}
@@ -191,8 +204,7 @@ func Scan(projectPath string) (*ScanResult, error) {
 				continue
 			}
 			for lineNum, line := range lines {
-				trimmed := strings.TrimSpace(line)
-				if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") {
+				if isCommentLine(line) {
 					continue
 				}
 				for _, p := range api.Patterns {
@@ -227,6 +239,7 @@ func Scan(projectPath string) (*ScanResult, error) {
 
 		if !declared && result.HasPrivacyInfo {
 			result.Findings = append(result.Findings, Finding{
+				Rule:      ruleid.PrivacyRequiredReasonUndeclared,
 				Severity:  "CRITICAL",
 				Guideline: "5.1.1",
 				Title:     "Required Reason API used but not declared: " + apiName,
@@ -235,6 +248,7 @@ func Scan(projectPath string) (*ScanResult, error) {
 			})
 		} else if !declared && !result.HasPrivacyInfo {
 			result.Findings = append(result.Findings, Finding{
+				Rule:      ruleid.PrivacyRequiredReasonNoManifest,
 				Severity:  "CRITICAL",
 				Guideline: "5.1.1",
 				Title:     "Required Reason API used without privacy manifest: " + apiName,
@@ -248,21 +262,33 @@ func Scan(projectPath string) (*ScanResult, error) {
 	for sdk := range trackingSDKsFound {
 		result.TrackingSDKs = append(result.TrackingSDKs, sdk)
 	}
+	sort.Strings(result.TrackingSDKs)
 
 	if len(trackingSDKsFound) > 0 && !hasATT {
 		sdkList := strings.Join(result.TrackingSDKs, ", ")
-		result.Findings = append(result.Findings, Finding{
+		f := Finding{
+			Rule:      ruleid.PrivacyTrackingNoATT,
 			Severity:  "CRITICAL",
 			Guideline: "5.1.2",
 			Title:     "Tracking SDKs detected without ATT implementation",
 			Detail:    "Found: " + sdkList + ". App Tracking Transparency prompt is required before any tracking.",
 			Fix:       "Import AppTrackingTransparency and call requestTrackingAuthorization() before initializing any tracking SDK.",
-		})
+		}
+		if onlyClearable(trackingSDKsFound) {
+			if reason, ok := adid.Assess(projectPath, []string{privacyContent}, adIDInSource); ok {
+				f.Severity = "INFO"
+				f.Title = adid.NoAdIDTitle
+				f.Detail = "Found: " + sdkList + ". " + reason
+				f.Fix = "No ATT prompt is needed while this holds. Add ATT before enabling ad-ID support, linking AdSupport, or adding an ads SDK."
+			}
+		}
+		result.Findings = append(result.Findings, f)
 	}
 
 	// 5. Check if privacy manifest declares tracking but no tracking SDKs found
 	if result.HasPrivacyInfo && strings.Contains(privacyContent, "NSPrivacyTracking") && strings.Contains(privacyContent, "<true/>") && len(trackingSDKsFound) == 0 {
 		result.Findings = append(result.Findings, Finding{
+			Rule:     ruleid.PrivacyTrackingDeclaredNoSDK,
 			Severity: "INFO",
 			Title:    "Privacy manifest declares tracking but no tracking SDKs detected",
 			Detail:   "NSPrivacyTracking is set to true but no known tracking SDKs were found in code.",
@@ -278,6 +304,35 @@ type FileHit struct {
 	Line int
 	Code string
 	API  string
+}
+
+// isCommentLine reports whether a line is a whole-line comment.
+func isCommentLine(line string) bool {
+	t := strings.TrimSpace(line)
+	return strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*")
+}
+
+// codeLines joins the lines that are not whole-line comments.
+func codeLines(lines []string) string {
+	var b strings.Builder
+	for _, l := range lines {
+		if !isCommentLine(l) {
+			b.WriteString(l)
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// onlyClearable reports whether every detected tracking SDK can be cleared of
+// the ATT requirement by building it without ad-ID support.
+func onlyClearable(sdks map[string]bool) bool {
+	for sdk := range sdks {
+		if !adid.ClearableSDKs[sdk] {
+			return false
+		}
+	}
+	return true
 }
 
 func formatHits(hits []FileHit) string {
@@ -309,11 +364,8 @@ func findPrivacyManifest(root string) (string, string) {
 
 	filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
-			if info != nil && info.IsDir() {
-				name := info.Name()
-				if name == "node_modules" || name == ".git" || name == "Pods" || name == "build" || name == "DerivedData" {
-					return filepath.SkipDir
-				}
+			if info != nil && info.IsDir() && path != root && srcwalk.SkipDir(info.Name()) {
+				return filepath.SkipDir
 			}
 			return nil
 		}
@@ -355,6 +407,10 @@ func detectLang(path string) string {
 		return "typescript"
 	case ".js", ".jsx":
 		return "javascript"
+	case ".dart":
+		// Only tracking-SDK and ATT detection read Dart; no Required Reason
+		// API lists it, so Flutter apps are matched on their plugin imports.
+		return "dart"
 	}
 	return ""
 }

@@ -197,3 +197,51 @@ func TestInspectBuildSDKMinimum(t *testing.T) {
 		})
 	}
 }
+
+// CocoaPods ships a pod's privacy manifest in a resource bundle
+// (<Pod>_Privacy.bundle) inside the framework or at the app root, not at the
+// framework root. Both count; a framework with neither is still reported.
+func TestInspectFrameworkPrivacyManifestInResourceBundles(t *testing.T) {
+	priv := marshalPlist(t, map[string]interface{}{
+		"NSPrivacyTracking":           false,
+		"NSPrivacyAccessedAPITypes":   []interface{}{},
+		"NSPrivacyCollectedDataTypes": []interface{}{},
+	}, plist.XMLFormat)
+	app := "Payload/Runner.app/"
+	ipa := buildIPA(t, map[string][]byte{
+		app + "Info.plist":            marshalPlist(t, map[string]interface{}{"CFBundleName": "Runner"}, plist.XMLFormat),
+		app + "PrivacyInfo.xcprivacy": priv,
+		// Manifest at the framework root.
+		app + "Frameworks/Flutter.framework/Flutter":               []byte("bin"),
+		app + "Frameworks/Flutter.framework/PrivacyInfo.xcprivacy": priv,
+		// Manifest in a resource bundle nested in the framework.
+		app + "Frameworks/GoogleUtilities.framework/GoogleUtilities":                                      []byte("bin"),
+		app + "Frameworks/GoogleUtilities.framework/GoogleUtilities_Privacy.bundle/PrivacyInfo.xcprivacy": priv,
+		// Manifest in the pod's bundle copied to the app root.
+		app + "Frameworks/google_sign_in_ios.framework/google_sign_in_ios":  []byte("bin"),
+		app + "google_sign_in_ios_privacy.bundle/PrivacyInfo.xcprivacy":     priv,
+		app + "Frameworks/GTMSessionFetcher.framework/GTMSessionFetcher":    []byte("bin"),
+		app + "GTMSessionFetcher_Core_Privacy.bundle/PrivacyInfo.xcprivacy": priv,
+		// No manifest anywhere.
+		app + "Frameworks/Turf.framework/Turf": []byte("bin"),
+		// A root bundle that only shares a prefix is not Turf's manifest.
+		app + "TurfLegacyKit.bundle/PrivacyInfo.xcprivacy": priv,
+	})
+
+	res, err := Inspect(ipa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var missing []Finding
+	for _, f := range res.Findings {
+		if f.Rule == "ipa-framework-privacy-manifest" {
+			missing = append(missing, f)
+		}
+	}
+	if len(missing) != 1 || missing[0].Title != "Framework 'Turf.framework' missing privacy manifest" {
+		t.Fatalf("want exactly Turf reported, got %v", titles(res))
+	}
+	if missing[0].File != "Frameworks/Turf.framework" {
+		t.Errorf("File = %q, want Frameworks/Turf.framework", missing[0].File)
+	}
+}

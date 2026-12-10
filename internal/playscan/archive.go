@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/RevylAI/greenlight/internal/ruleid"
 )
 
 // pageSize16KB is the alignment Google Play requires of native code so it can
@@ -32,6 +34,14 @@ type nativeLib struct {
 	// SegmentAlign is the smallest alignment across the ELF LOAD segments.
 	SegmentAlign uint64
 	HasRelro     bool
+	// RelroNotNeeded is set when the library has nothing for GNU_RELRO to
+	// protect: no writable segment, or no dynamic relocations for the loader
+	// to apply (Flutter's libapp.so, a Dart AOT snapshot, is one).
+	RelroNotNeeded bool
+	// The PT_DYNAMIC segment's file range, and whether any LOAD segment is
+	// writable, which together decide RelroNotNeeded.
+	dynOffset, dynSize      uint64
+	hasDynamic, hasWritable bool
 	// ZipOffset is where the entry's data begins in the archive, which must be
 	// 16 KB aligned for the loader to map the library directly.
 	ZipOffset int64
@@ -90,6 +100,7 @@ func ScanArchive(archivePath string) (*ScanResult, error) {
 			result.Findings = append(result.Findings, Finding{
 				Severity: sevWarn,
 				Policy:   "Scan coverage",
+				Rule:     ruleid.PlayManifestUnreadable,
 				Title:    "Could not decode the bundled AndroidManifest.xml",
 				Detail: "The archive's manifest could not be decoded, so manifest-based policy checks were skipped: " + err.Error() +
 					". Native code checks below are unaffected.",
@@ -128,6 +139,7 @@ func ScanArchive(archivePath string) (*ScanResult, error) {
 		result.Findings = append(result.Findings, Finding{
 			Severity: sevWarn,
 			Policy:   "Play Billing Library",
+			Rule:     ruleid.PlayBillingVersionUnknown,
 			Title:    "Play Billing Library is bundled but its version could not be read",
 			Detail: "The archive contains Play Billing Library code (" + billing.evidence + ") but no billing.properties or " +
 				"META-INF/com.android.billingclient_billing.version naming its version, so the support window could not be checked. " +
@@ -171,6 +183,7 @@ func gradleOnlyCoverageFinding(archivePath string, billingCovered bool) Finding 
 	return Finding{
 		Severity: sevInfo,
 		Policy:   "Scan coverage",
+		Rule:     ruleid.PlayCoverageSkipped,
 		Title:    "Dependency-based checks were skipped for this artifact",
 		Detail: "A built archive carries no Gradle state, so these source-only checks did not run: " + skipped +
 			". Manifest, permission, and native code checks all ran normally.",
@@ -336,6 +349,7 @@ func check64BitParity(libs []nativeLib) []Finding {
 		findings = append(findings, Finding{
 			Severity: sevCritical,
 			Policy:   "64-bit requirement",
+			Rule:     ruleid.Play64BitMissing,
 			Title:    "32-bit native code ships without its 64-bit counterpart",
 			Detail: "Google Play requires every app with native code to provide a 64-bit library for each 32-bit ABI it supports. " +
 				strings.Join(missingABIs, "; ") + ". Play rejects a bundle that carries only 32-bit native code for an ABI.",
@@ -348,6 +362,7 @@ func check64BitParity(libs []nativeLib) []Finding {
 		findings = append(findings, Finding{
 			Severity: sevHigh,
 			Policy:   "64-bit requirement",
+			Rule:     ruleid.Play64BitMissing,
 			Title:    "32-bit native libraries are missing 64-bit builds",
 			Detail: "These 32-bit libraries have no matching build in the corresponding 64-bit ABI: " +
 				strings.Join(partialGaps, "; ") + ". Calling System.loadLibrary for one of them on a 64-bit-only device fails with UnsatisfiedLinkError.",
@@ -399,6 +414,11 @@ const elfHeaderWindow = 64 << 10
 // crafted archive with many entries cannot make the scan inflate gigabytes.
 const nativeReadBudget = 64 << 20
 
+// relroProbeBudget caps the decompressed bytes inflated, across every library,
+// to reach a dynamic section beyond the header window. Only arm64 libraries
+// without GNU_RELRO are probed, so this is rarely touched.
+const relroProbeBudget = 256 << 20
+
 // collectNativeLibs finds every packaged .so and reads what the alignment
 // checks need. Both archive layouts are handled.
 //
@@ -408,6 +428,7 @@ const nativeReadBudget = 64 << 20
 func collectNativeLibs(zr *zip.Reader, kind ArchiveKind) []nativeLib {
 	var libs []nativeLib
 	budget := nativeReadBudget
+	probeBudget := int64(relroProbeBudget)
 	for _, f := range zr.File {
 		if !strings.HasSuffix(f.Name, ".so") {
 			continue
@@ -445,6 +466,9 @@ func collectNativeLibs(zr *zip.Reader, kind ArchiveKind) []nativeLib {
 			continue
 		}
 		readELFAlignment(&lib, data)
+		if lib.ParseErr == nil && !lib.HasRelro && lib.ABI == "arm64-v8a" {
+			lib.RelroNotNeeded = relroNotNeeded(f, &lib, data, &probeBudget)
+		}
 		libs = append(libs, lib)
 	}
 
@@ -482,16 +506,33 @@ func abiFromPath(name, prefix string) string {
 	return path.Dir(rest)
 }
 
-// ELF program header types the 16 KB checks read.
+// ELF program header types and dynamic tags the 16 KB checks read.
 const (
 	ptLoad      = 1
+	ptDynamic   = 2
 	ptGNURelro  = 0x6474e552
+	pfWrite     = 2
 	elfClass32  = 1
 	elfClass64  = 2
 	elfDataLSB  = 1
 	elfDataMSB  = 2
 	elfIdentLen = 16
 )
+
+// relocSizeTags are the dynamic tags giving the size of a relocation table
+// (plus DT_TEXTREL, which marks relocations against read-only segments). Any
+// of them with a non-zero value means the loader writes relocated data that
+// GNU_RELRO exists to re-protect.
+var relocSizeTags = map[uint64]bool{
+	2:          true, // DT_PLTRELSZ
+	8:          true, // DT_RELASZ
+	18:         true, // DT_RELSZ
+	22:         true, // DT_TEXTREL
+	35:         true, // DT_RELRSZ
+	0x60000010: true, // DT_ANDROID_RELSZ
+	0x60000012: true, // DT_ANDROID_RELASZ
+	0x6fffe001: true, // DT_ANDROID_RELRSZ
+}
 
 // readELFAlignment records the minimum LOAD segment alignment and whether the
 // library has GNU_RELRO, both of which the 16 KB requirement depends on. It
@@ -514,9 +555,9 @@ func readELFAlignment(lib *nativeLib, data []byte) {
 	}
 
 	// Offsets of e_phoff, e_phentsize, e_phnum and, within a program header,
-	// p_align, for each ELF class.
+	// p_flags, p_offset, p_filesz and p_align, for each ELF class.
 	var phoff uint64
-	var phentsize, phnum, alignOff, minEntSize int
+	var phentsize, phnum, flagsOff, offsetOff, fileszOff, alignOff, minEntSize int
 	switch data[4] {
 	case elfClass64:
 		if len(data) < 64 {
@@ -525,7 +566,7 @@ func readELFAlignment(lib *nativeLib, data []byte) {
 		}
 		phoff = bo.Uint64(data[32:40])
 		phentsize, phnum = int(bo.Uint16(data[54:56])), int(bo.Uint16(data[56:58]))
-		alignOff, minEntSize = 48, 56
+		flagsOff, offsetOff, fileszOff, alignOff, minEntSize = 4, 8, 32, 48, 56
 	case elfClass32:
 		if len(data) < 52 {
 			lib.ParseErr = fmt.Errorf("truncated ELF header")
@@ -533,7 +574,7 @@ func readELFAlignment(lib *nativeLib, data []byte) {
 		}
 		phoff = uint64(bo.Uint32(data[28:32]))
 		phentsize, phnum = int(bo.Uint16(data[42:44])), int(bo.Uint16(data[44:46]))
-		alignOff, minEntSize = 28, 32
+		flagsOff, offsetOff, fileszOff, alignOff, minEntSize = 24, 4, 16, 28, 32
 	default:
 		lib.ParseErr = fmt.Errorf("unknown ELF class %d", data[4])
 		return
@@ -547,25 +588,102 @@ func readELFAlignment(lib *nativeLib, data []byte) {
 		return
 	}
 
+	is64 := data[4] == elfClass64
+	word := func(ph []byte, off int) uint64 {
+		if is64 {
+			return bo.Uint64(ph[off : off+8])
+		}
+		return uint64(bo.Uint32(ph[off : off+4]))
+	}
+
 	var minAlign uint64
 	for i := range phnum {
 		ph := data[int(phoff)+i*phentsize:]
-		var align uint64
-		if data[4] == elfClass64 {
-			align = bo.Uint64(ph[alignOff : alignOff+8])
-		} else {
-			align = uint64(bo.Uint32(ph[alignOff : alignOff+4]))
-		}
 		switch bo.Uint32(ph[0:4]) {
 		case ptLoad:
-			if minAlign == 0 || align < minAlign {
+			if align := word(ph, alignOff); minAlign == 0 || align < minAlign {
 				minAlign = align
 			}
+			if bo.Uint32(ph[flagsOff:flagsOff+4])&pfWrite != 0 {
+				lib.hasWritable = true
+			}
+		case ptDynamic:
+			lib.hasDynamic = true
+			lib.dynOffset, lib.dynSize = word(ph, offsetOff), word(ph, fileszOff)
 		case ptGNURelro:
 			lib.HasRelro = true
 		}
 	}
 	lib.SegmentAlign = minAlign
+}
+
+// relroNotNeeded reports whether a library without GNU_RELRO has nothing for
+// it to protect. A library with no writable LOAD segment, or no dynamic
+// section, has no relocated data. Otherwise the dynamic section decides: no
+// relocation table means the loader never writes the writable segment, as in
+// Flutter's libapp.so, whose only writable page holds the dynamic section.
+//
+// data is the start of the file already read; the dynamic section usually
+// lies past it, at the end of the library, so the entry is re-opened and
+// inflated up to it within probeBudget. Any failure answers false, keeping the
+// finding.
+func relroNotNeeded(f *zip.File, lib *nativeLib, data []byte, probeBudget *int64) bool {
+	if !lib.hasWritable || !lib.hasDynamic {
+		return true
+	}
+	const maxDynamic = 64 << 10
+	if lib.dynSize == 0 || lib.dynSize > maxDynamic {
+		return false
+	}
+	var dyn []byte
+	if lib.dynOffset <= uint64(len(data)) && lib.dynSize <= uint64(len(data))-lib.dynOffset {
+		dyn = data[lib.dynOffset : lib.dynOffset+lib.dynSize]
+	} else {
+		budget := uint64(max(*probeBudget, 0))
+		if lib.dynOffset >= budget || lib.dynSize > budget-lib.dynOffset {
+			return false
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return false
+		}
+		defer rc.Close()
+		skipped, err := io.CopyN(io.Discard, rc, int64(lib.dynOffset))
+		*probeBudget -= skipped
+		if err != nil {
+			return false
+		}
+		dyn = make([]byte, lib.dynSize)
+		n, err := io.ReadFull(rc, dyn)
+		*probeBudget -= int64(n)
+		if err != nil {
+			return false
+		}
+	}
+
+	bo := binary.ByteOrder(binary.LittleEndian)
+	if data[5] == elfDataMSB {
+		bo = binary.BigEndian
+	}
+	entSize := 8
+	if data[4] == elfClass64 {
+		entSize = 16
+	}
+	for off := 0; off+entSize <= len(dyn); off += entSize {
+		var tag, val uint64
+		if entSize == 16 {
+			tag, val = bo.Uint64(dyn[off:]), bo.Uint64(dyn[off+8:])
+		} else {
+			tag, val = uint64(bo.Uint32(dyn[off:])), uint64(bo.Uint32(dyn[off+4:]))
+		}
+		if tag == 0 { // DT_NULL ends the table
+			return true
+		}
+		if relocSizeTags[tag] && (val > 0 || tag == 22) {
+			return false
+		}
+	}
+	return true
 }
 
 // checkPageAlignment produces the 16 KB page size findings.
@@ -589,7 +707,7 @@ func checkPageAlignment(libs []nativeLib, kind ArchiveKind) []Finding {
 		if lib.SegmentAlign > 0 && lib.SegmentAlign < pageSize16KB {
 			unaligned = append(unaligned, fmt.Sprintf("%s (align %s)", path.Base(lib.Path), formatAlign(lib.SegmentAlign)))
 		}
-		if !lib.HasRelro {
+		if !lib.HasRelro && !lib.RelroNotNeeded {
 			missingRelro = append(missingRelro, path.Base(lib.Path))
 		}
 		// Zip alignment only applies to an APK, where the loader maps the
@@ -606,6 +724,7 @@ func checkPageAlignment(libs []nativeLib, kind ArchiveKind) []Finding {
 		findings = append(findings, Finding{
 			Severity: sevCritical,
 			Policy:   "16 KB page size",
+			Rule:     ruleid.Play16KBAlignment,
 			Title:    "Native libraries are not 16 KB aligned",
 			Detail: fmt.Sprintf(
 				"Google Play requires apps targeting Android 15 and above to support 16 KB page sizes, and these arm64-v8a libraries have LOAD segments aligned below 16384 bytes: %s. "+
@@ -620,6 +739,7 @@ func checkPageAlignment(libs []nativeLib, kind ArchiveKind) []Finding {
 		findings = append(findings, Finding{
 			Severity: sevHigh,
 			Policy:   "16 KB page size",
+			Rule:     ruleid.Play16KBZipAlignment,
 			Title:    "Uncompressed native libraries are not 16 KB zip-aligned",
 			Detail: fmt.Sprintf(
 				"These libraries are stored uncompressed but do not begin on a 16384-byte boundary in the archive: %s. "+
@@ -634,9 +754,10 @@ func checkPageAlignment(libs []nativeLib, kind ArchiveKind) []Finding {
 		findings = append(findings, Finding{
 			Severity: sevWarn,
 			Policy:   "16 KB page size",
+			Rule:     ruleid.Play16KBRelro,
 			Title:    "Native libraries are missing GNU_RELRO",
 			Detail: fmt.Sprintf(
-				"These libraries have no GNU_RELRO segment: %s. Combining a RELRO-enabled section with a non-RELRO one on the same page crashes the app on 16 KB devices.",
+				"These libraries have dynamic relocations but no GNU_RELRO segment: %s. Combining a RELRO-enabled section with a non-RELRO one on the same page crashes the app on 16 KB devices.",
 				strings.Join(truncateList(missingRelro, 6), ", ")),
 			Fix: "Rebuild with a current NDK, which emits GNU_RELRO by default.",
 			Doc: docPageSizes,

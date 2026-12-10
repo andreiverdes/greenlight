@@ -257,6 +257,11 @@ func printCodescanFinding(w *os.File, f codescan.Finding) {
 		fmt.Fprintln(w, f.Fix)
 	}
 
+	// The id .greenlight.yml uses to tune or silence this rule.
+	if f.Rule != "" {
+		dim.Fprintf(w, "             rule: %s\n", f.Rule)
+	}
+
 	fmt.Fprintln(w)
 }
 

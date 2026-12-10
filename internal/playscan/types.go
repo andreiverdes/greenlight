@@ -14,6 +14,9 @@ package playscan
 // Finding is a single Play policy issue. Severity strings match the unified
 // preflight vocabulary ("CRITICAL", "HIGH", "WARN", "INFO").
 type Finding struct {
+	// Rule is the stable check id (see package ruleid) that .greenlight.yml
+	// uses to disable or re-grade the check.
+	Rule     string `json:"rule,omitempty"`
 	Severity string `json:"severity"`
 	// Policy is the human-readable policy or requirement name. Play policies
 	// are named rather than numbered, so this is not an Apple-style section.

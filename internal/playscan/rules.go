@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/RevylAI/greenlight/internal/ruleid"
 )
 
 // Policy documentation URLs. Only pages verified to exist are referenced —
@@ -139,6 +141,7 @@ func ruleTargetAPILevel(c *ruleContext) []Finding {
 		return []Finding{{
 			Severity: sevWarn,
 			Policy:   "Target API level",
+			Rule:     ruleid.PlayTargetSDK,
 			Title:    fmt.Sprintf("targetSdk %d is below the phone requirement, and this is a %s app", c.targetSDK, ff),
 			Detail: fmt.Sprintf(
 				"This manifest declares a %s app, which Play holds to its own target API schedule rather than the phone and tablet one. "+
@@ -158,6 +161,7 @@ func ruleTargetAPILevel(c *ruleContext) []Finding {
 		return []Finding{{
 			Severity: sevWarn,
 			Policy:   "Target API level",
+			Rule:     ruleid.PlayTargetSDKUnknown,
 			Title:    "Could not determine targetSdk",
 			Detail: "No integer targetSdk was found in the Gradle files or the manifest, so the target API level requirement could not be checked. " +
 				"This usually means the value comes from an ext property, a version catalog, or a convention plugin.",
@@ -172,6 +176,7 @@ func ruleTargetAPILevel(c *ruleContext) []Finding {
 		return []Finding{{
 			Severity: sevCritical,
 			Policy:   "Target API level",
+			Rule:     ruleid.PlayTargetSDK,
 			Title:    fmt.Sprintf("targetSdk %d is below the API %d floor for existing apps", c.targetSDK, requiredTargetSDKExisting),
 			Detail: fmt.Sprintf(
 				"Apps already on Google Play must target API %d or higher to stay available to new users on devices running a newer Android version than the app targets. "+
@@ -187,6 +192,7 @@ func ruleTargetAPILevel(c *ruleContext) []Finding {
 		return []Finding{{
 			Severity: sevHigh,
 			Policy:   "Target API level",
+			Rule:     ruleid.PlayTargetSDK,
 			Title:    fmt.Sprintf("targetSdk %d is below API %d, required for new submissions", c.targetSDK, requiredTargetSDKNew),
 			Detail: fmt.Sprintf(
 				"New apps and updates to existing apps must target Android %d (API %d) or higher to be published. %s. "+
@@ -213,6 +219,7 @@ func rulePlayBillingVersion(c *ruleContext) []Finding {
 		return []Finding{{
 			Severity: sevWarn,
 			Policy:   "Play Billing Library",
+			Rule:     ruleid.PlayBillingVersion,
 			Title:    fmt.Sprintf("Play Billing Library %s loses support on %s", c.gradle.BillingVersionRaw, billing8Deadline.Format("January 2, 2006")),
 			Detail: fmt.Sprintf(
 				"Play Billing Library 8 is supported today, but after its deprecation date new apps and updates using it can no longer be published. %s; an extension to November 1, 2027 can be requested in Play Console.",
@@ -226,6 +233,7 @@ func rulePlayBillingVersion(c *ruleContext) []Finding {
 	return []Finding{{
 		Severity: sevHigh,
 		Policy:   "Play Billing Library",
+		Rule:     ruleid.PlayBillingVersion,
 		Title:    fmt.Sprintf("Play Billing Library %s is past its support window", c.gradle.BillingVersionRaw),
 		Detail: fmt.Sprintf(
 			"Play Billing Library 7 and below lose support and updates using them can no longer be published. %s. "+
@@ -241,6 +249,7 @@ func rulePlayBillingVersion(c *ruleContext) []Finding {
 // restrictedPermission is a permission whose mere presence creates a Play
 // obligation — a declaration form, an approved use case, or a demo video.
 type restrictedPermission struct {
+	id       string
 	names    []string
 	severity string
 	policy   string
@@ -249,11 +258,13 @@ type restrictedPermission struct {
 	fix      string
 	doc      string
 	// minTargetSDK gates policies that only bind above a target level; 0 means
-	// the policy applies regardless. An unknown targetSdk is not exempted.
+	// the policy applies regardless. An unknown targetSdk is assumed to meet
+	// the current Play requirement and no more, so an entry gated above it
+	// (API 37+) is skipped rather than reported for a target nobody declared.
 	minTargetSDK int
 	// maxTargetSDK limits an entry to targets below it, for the softer
-	// counterpart of a minTargetSDK entry. An unknown targetSdk skips it, so
-	// the stricter entry reports alone.
+	// counterpart of a minTargetSDK entry. An unknown targetSdk reports it,
+	// since the assumed target is below the stricter entry's level.
 	maxTargetSDK int
 	// deadline, when set, appends the time left until the policy becomes
 	// mandatory to the detail.
@@ -267,6 +278,7 @@ type restrictedPermission struct {
 
 var restrictedPermissions = []restrictedPermission{
 	{
+		id: ruleid.PlayPermSMS,
 		names: []string{
 			"android.permission.READ_SMS", "android.permission.SEND_SMS",
 			"android.permission.RECEIVE_SMS", "android.permission.RECEIVE_MMS",
@@ -281,6 +293,7 @@ var restrictedPermissions = []restrictedPermission{
 		doc: docRestrictedPerms,
 	},
 	{
+		id:       ruleid.PlayPermCallLog,
 		names:    []string{"android.permission.READ_CALL_LOG", "android.permission.WRITE_CALL_LOG", "android.permission.PROCESS_OUTGOING_CALLS"},
 		severity: sevHigh,
 		policy:   "SMS and Call Log permissions",
@@ -291,6 +304,7 @@ var restrictedPermissions = []restrictedPermission{
 		doc: docOct2026Policy,
 	},
 	{
+		id:       ruleid.PlayPermAllFiles,
 		names:    []string{"android.permission.MANAGE_EXTERNAL_STORAGE"},
 		severity: sevHigh,
 		policy:   "All files access",
@@ -301,6 +315,7 @@ var restrictedPermissions = []restrictedPermission{
 		doc: docRestrictedPerms,
 	},
 	{
+		id:       ruleid.PlayPermQueryAllPackages,
 		names:    []string{"android.permission.QUERY_ALL_PACKAGES"},
 		severity: sevHigh,
 		policy:   "Package visibility",
@@ -311,6 +326,7 @@ var restrictedPermissions = []restrictedPermission{
 		doc: docRestrictedPerms,
 	},
 	{
+		id:       ruleid.PlayPermInstallPackages,
 		names:    []string{"android.permission.REQUEST_INSTALL_PACKAGES"},
 		severity: sevHigh,
 		policy:   "Device and Network Abuse",
@@ -321,6 +337,7 @@ var restrictedPermissions = []restrictedPermission{
 		doc: docProgramPolicy,
 	},
 	{
+		id:       ruleid.PlayPermBackgroundLocation,
 		names:    []string{"android.permission.ACCESS_BACKGROUND_LOCATION"},
 		severity: sevHigh,
 		policy:   "Background location",
@@ -331,6 +348,7 @@ var restrictedPermissions = []restrictedPermission{
 		doc: docRestrictedPerms,
 	},
 	{
+		id:           ruleid.PlayPermMedia,
 		names:        []string{"android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO"},
 		severity:     sevWarn,
 		policy:       "Photo and Video Permissions",
@@ -341,6 +359,7 @@ var restrictedPermissions = []restrictedPermission{
 		minTargetSDK: 33,
 	},
 	{
+		id:       ruleid.PlayPermAccessibility,
 		names:    []string{"android.permission.BIND_ACCESSIBILITY_SERVICE"},
 		severity: sevHigh,
 		policy:   "Accessibility API",
@@ -352,6 +371,7 @@ var restrictedPermissions = []restrictedPermission{
 		componentBound: true,
 	},
 	{
+		id:       ruleid.PlayPermOverlay,
 		names:    []string{"android.permission.SYSTEM_ALERT_WINDOW"},
 		severity: sevWarn,
 		policy:   "Overlay permissions",
@@ -361,6 +381,7 @@ var restrictedPermissions = []restrictedPermission{
 		doc:      docProgramPolicy,
 	},
 	{
+		id:             ruleid.PlayPermDeviceAdmin,
 		names:          []string{"android.permission.BIND_DEVICE_ADMIN"},
 		severity:       sevWarn,
 		policy:         "Device admin",
@@ -371,6 +392,7 @@ var restrictedPermissions = []restrictedPermission{
 		componentBound: true,
 	},
 	{
+		id:             ruleid.PlayPermVPN,
 		names:          []string{"android.permission.BIND_VPN_SERVICE"},
 		severity:       sevWarn,
 		policy:         "VPN Service",
@@ -381,6 +403,7 @@ var restrictedPermissions = []restrictedPermission{
 		componentBound: true,
 	},
 	{
+		id:       ruleid.PlayPermUsageStats,
 		names:    []string{"android.permission.PACKAGE_USAGE_STATS"},
 		severity: sevWarn,
 		policy:   "User Data",
@@ -390,6 +413,7 @@ var restrictedPermissions = []restrictedPermission{
 		doc:      docProgramPolicy,
 	},
 	{
+		id:           ruleid.PlayPermContacts,
 		names:        []string{"android.permission.READ_CONTACTS", "android.permission.WRITE_CONTACTS"},
 		severity:     sevInfo,
 		policy:       "Contact Permissions",
@@ -400,6 +424,7 @@ var restrictedPermissions = []restrictedPermission{
 		maxTargetSDK: 37,
 	},
 	{
+		id:           ruleid.PlayPermReadContacts37,
 		names:        []string{"android.permission.READ_CONTACTS"},
 		severity:     sevWarn,
 		policy:       "Contact Permissions",
@@ -411,6 +436,7 @@ var restrictedPermissions = []restrictedPermission{
 		deadline:     policyDeadlineJan2027,
 	},
 	{
+		id:       ruleid.PlayPermManageContacts,
 		names:    []string{"android.permission.MANAGE_CONTACTS"},
 		severity: sevWarn,
 		policy:   "Manage Contacts Permission",
@@ -421,6 +447,7 @@ var restrictedPermissions = []restrictedPermission{
 		deadline: policyDeadlineAug2027,
 	},
 	{
+		id:           ruleid.PlayPermLocalNetwork,
 		names:        []string{"android.permission.ACCESS_LOCAL_NETWORK"},
 		severity:     sevWarn,
 		policy:       "Local Network Permission",
@@ -432,6 +459,7 @@ var restrictedPermissions = []restrictedPermission{
 		deadline:     policyDeadlineAug2027,
 	},
 	{
+		id:           ruleid.PlayPermFineLocation,
 		names:        []string{"android.permission.ACCESS_FINE_LOCATION"},
 		severity:     sevInfo,
 		policy:       "Location Permissions",
@@ -442,6 +470,7 @@ var restrictedPermissions = []restrictedPermission{
 		maxTargetSDK: 37,
 	},
 	{
+		id:           ruleid.PlayPermFineLocation37,
 		names:        []string{"android.permission.ACCESS_FINE_LOCATION"},
 		severity:     sevWarn,
 		policy:       "Location Permissions",
@@ -459,11 +488,18 @@ func ruleRestrictedPermissions(c *ruleContext) []Finding {
 		return nil
 	}
 	var findings []Finding
+	// An unresolved targetSdk is reported once, by ruleTargetAPILevel. Here
+	// it is taken as the level Play currently requires, so a permission is
+	// still surfaced but a policy that binds only from a future target is not.
+	target := c.targetSDK
+	if target == 0 {
+		target = requiredTargetSDKNew
+	}
 	for _, rp := range restrictedPermissions {
-		if rp.minTargetSDK > 0 && c.targetSDK > 0 && c.targetSDK < rp.minTargetSDK {
+		if rp.minTargetSDK > 0 && target < rp.minTargetSDK {
 			continue
 		}
-		if rp.maxTargetSDK > 0 && (c.targetSDK == 0 || c.targetSDK >= rp.maxTargetSDK) {
+		if rp.maxTargetSDK > 0 && target >= rp.maxTargetSDK {
 			continue
 		}
 		var hit []string
@@ -488,6 +524,7 @@ func ruleRestrictedPermissions(c *ruleContext) []Finding {
 		findings = append(findings, Finding{
 			Severity: rp.severity,
 			Policy:   rp.policy,
+			Rule:     rp.id,
 			Title:    rp.title,
 			Detail:   detail,
 			Fix:      rp.fix,
@@ -544,6 +581,7 @@ func ruleForegroundServiceTypes(c *ruleContext) []Finding {
 		findings = append(findings, Finding{
 			Severity: sevCritical,
 			Policy:   "Foreground services",
+			Rule:     ruleid.PlayFGSPermission,
 			Title:    "Foreground service declared without the FOREGROUND_SERVICE permission",
 			Detail: "The manifest declares a foreground service but does not request android.permission.FOREGROUND_SERVICE, which every foreground service has required since API 28. " +
 				"startForeground() throws SecurityException, so the feature fails on every supported device.",
@@ -571,6 +609,7 @@ func ruleForegroundServiceTypes(c *ruleContext) []Finding {
 			findings = append(findings, Finding{
 				Severity: sevCritical,
 				Policy:   "Foreground services",
+				Rule:     ruleid.PlayFGSTypePermission,
 				Title:    fmt.Sprintf("Foreground service type %q is missing its required permission", t),
 				Detail: fmt.Sprintf(
 					"Service %s declares foregroundServiceType=%q but the manifest does not request %s. "+
@@ -587,6 +626,7 @@ func ruleForegroundServiceTypes(c *ruleContext) []Finding {
 			findings = append(findings, Finding{
 				Severity: sevHigh,
 				Policy:   "Foreground services",
+				Rule:     ruleid.PlayFGSSpecialUse,
 				Title:    "specialUse foreground service requires a Play Console declaration",
 				Detail: "The specialUse foreground service type exists for cases none of the defined types cover, and Play requires a written justification in Console describing the use case. " +
 					"Submitting without it is rejected.",
@@ -609,6 +649,7 @@ func ruleDebuggable(c *ruleContext) []Finding {
 	return []Finding{{
 		Severity: sevCritical,
 		Policy:   "Malicious Behavior",
+		Rule:     ruleid.PlayDebuggable,
 		Title:    "android:debuggable is set to true",
 		Detail: "Google Play rejects uploads whose manifest is marked debuggable. It also exposes the app's internals to any process on the device, " +
 			"which is a security finding in its own right.",
@@ -645,6 +686,7 @@ func ruleExportedComponents(c *ruleContext) []Finding {
 	return []Finding{{
 		Severity: sevCritical,
 		Policy:   "Manifest requirements",
+		Rule:     ruleid.PlayExportedMissing,
 		Title:    "Component with an intent filter is missing android:exported",
 		Detail: fmt.Sprintf(
 			"Apps targeting API 31 and above must set android:exported explicitly on every activity, service, and receiver that declares an intent filter. "+
@@ -666,6 +708,7 @@ func ruleCleartextTraffic(c *ruleContext) []Finding {
 	return []Finding{{
 		Severity: sevWarn,
 		Policy:   "User Data",
+		Rule:     ruleid.PlayCleartextTraffic,
 		Title:    "android:usesCleartextTraffic is enabled",
 		Detail: "The app opts in to unencrypted HTTP for all destinations. Play requires personal and sensitive user data to be transmitted securely, " +
 			"and cleartext traffic is a standard finding in pre-launch security reports.",
@@ -692,6 +735,7 @@ func ruleAdvertisingID(c *ruleContext) []Finding {
 	return []Finding{{
 		Severity: sevHigh,
 		Policy:   "Advertising ID",
+		Rule:     ruleid.PlayAdIDPermission,
 		Title:    "Ads SDK present without the AD_ID permission",
 		Detail: "An advertising or monetization SDK is a dependency, but the manifest does not declare com.google.android.gms.permission.AD_ID. " +
 			"Apps targeting API 33 and above must declare it to read the advertising ID; without it the ID comes back as all zeros and attribution and ad revenue degrade silently. " +
@@ -713,6 +757,7 @@ func ruleAccountDeletion(c *ruleContext) []Finding {
 	return []Finding{{
 		Severity: sevHigh,
 		Policy:   "Account deletion",
+		Rule:     ruleid.PlayAccountDeletion,
 		Title:    "Account creation requires in-app AND web account deletion",
 		Detail: "An authentication SDK is a dependency, so the app appears to let users create accounts. Play requires such apps to offer account deletion from inside the app " +
 			"and through a web URL that works without reinstalling, with that URL entered in the Data safety form. Deactivating or freezing an account does not satisfy this, " +

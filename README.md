@@ -321,21 +321,39 @@ Start with `--dry-run`. It generates the tests and prints them without touching 
 
 ## Configuration (`.greenlight.yml`)
 
-Drop a `.greenlight.yml` in your project root to tune the code scan:
+Drop a `.greenlight.yml` in your project root to tune the checks. Every finding carries a rule id (`"rule"` in JSON, `rule:` in the terminal report), and the same file tunes the code scan rules and the metadata, privacy, Play and IPA checks by that id:
 
 ```yaml
 rules:
   hardcoded-ipv4:
-    severity: info        # info | warn | critical
+    severity: info        # info | warn | high | critical
   platform-reference:
     enabled: false        # turn a rule off
+  play-16kb-relro:
+    enabled: false        # a reviewed false positive, silenced
+  ipa-framework-privacy-manifest:
+    ignore:               # silence one rule on matching paths only
+      - Turf.framework
+  privacy-tracking-no-att:
+    severity: high        # re-grade a check outside the code scan
 ignore:
   - vendor                # skip a directory, anywhere in the tree
   - "*.generated.ts"      # skip by filename
   - src/legacy            # skip a path
 ```
 
-It applies to `codescan` and to the codescan portion of `preflight`. Point at a specific file with `codescan --config path/to/.greenlight.yml`.
+`ignore` globs match the finding's file, relative to the project (for an IPA finding, relative to the `.app`, such as `Frameworks/Turf.framework`). They take a full path glob, a filename glob, a bare directory or segment name, or a path prefix. Findings that point at no file can be disabled or re-graded but not ignored by path.
+
+It applies to `codescan`, `playscan` and every scanner in `preflight`, so once a false positive is reviewed and silenced, `--exit-code` gates CI on what is left. Point `codescan` at a specific file with `codescan --config path/to/.greenlight.yml`. An unknown rule id or field is an error rather than a silent no-op.
+
+Rule ids outside the code scan:
+
+| Scanner | Rule ids |
+|---|---|
+| metadata | `metadata-app-name-missing` `metadata-description-missing` `metadata-version-missing` `metadata-bundle-id-missing` `metadata-bundle-id-format` `metadata-app-icon-missing` `metadata-purpose-string-vague` `metadata-purpose-string-empty` `metadata-ios-config-missing` `metadata-display-name-missing` `metadata-placeholder-value` `metadata-privacy-policy-missing` |
+| privacy | `privacy-manifest-missing` `privacy-required-reason-undeclared` `privacy-required-reason-no-manifest` `privacy-tracking-no-att` `privacy-tracking-declared-no-sdk` |
+| playscan | `play-target-sdk` `play-target-sdk-unknown` `play-billing-version` `play-billing-version-unknown` `play-perm-sms` `play-perm-call-log` `play-perm-all-files` `play-perm-query-all-packages` `play-perm-install-packages` `play-perm-background-location` `play-perm-media` `play-perm-accessibility` `play-perm-overlay` `play-perm-device-admin` `play-perm-vpn` `play-perm-usage-stats` `play-perm-contacts` `play-perm-read-contacts-37` `play-perm-manage-contacts` `play-perm-local-network` `play-perm-fine-location` `play-perm-fine-location-37` `play-fgs-permission` `play-fgs-type-permission` `play-fgs-special-use` `play-debuggable` `play-exported-missing` `play-cleartext-traffic` `play-ad-id-permission` `play-account-deletion` `play-manifest-unreadable` `play-coverage-skipped` `play-64bit-missing` `play-16kb-alignment` `play-16kb-zip-alignment` `play-16kb-relro` |
+| ipa | `ipa-invalid-structure` `ipa-info-plist-missing` `ipa-info-plist-unparseable` `ipa-version-missing` `ipa-display-name-missing` `ipa-ats-disabled` `ipa-purpose-string-empty` `ipa-purpose-string-vague` `ipa-build-sdk-unknown` `ipa-build-sdk-outdated` `ipa-privacy-manifest-missing` `ipa-privacy-manifest-unparseable` `ipa-privacy-manifest-empty` `ipa-privacy-tracking-undeclared` `ipa-privacy-api-types-undeclared` `ipa-privacy-data-types-undeclared` `ipa-launch-storyboard-missing` `ipa-app-icon-missing` `ipa-app-icon-unverified` `ipa-app-icon-sizes` `ipa-size` `ipa-framework-privacy-manifest` |
 
 To silence one line rather than a whole rule, use an inline directive on the offending line or the line directly above it:
 
@@ -391,7 +409,7 @@ greenlight
 │   ├── ipa           Binary inspection (with --ipa)
 │   └── --verify      Chain the runtime tier onto the same run
 │
-├── codescan          Code only, tunable via .greenlight.yml
+├── codescan          Code only
 ├── privacy           Privacy manifest only
 ├── playscan          Google Play only, source or --apk / --aab
 ├── ipa               Binary only

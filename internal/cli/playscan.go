@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/RevylAI/greenlight/internal/codescan"
 	"github.com/RevylAI/greenlight/internal/playscan"
 	"github.com/fatih/color"
 	"github.com/spf13/cobra"
@@ -117,6 +118,27 @@ func runPlayscan(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("play scan failed: %w", err)
 	}
 	elapsed := time.Since(start)
+
+	// .greenlight.yml in the project tunes these checks by rule id, exactly
+	// as it does for preflight, so --exit-code gates on the reviewed result.
+	cfg, err := codescan.LoadConfig(path)
+	if err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+	if cfg != nil {
+		kept := result.Findings[:0]
+		for _, f := range result.Findings {
+			sev, keep := cfg.Override(f.Rule, f.File)
+			if !keep {
+				continue
+			}
+			if sev != "" {
+				f.Severity = sev
+			}
+			kept = append(kept, f)
+		}
+		result.Findings = kept
+	}
 
 	out := os.Stdout
 	if playscanOutput != "" {
@@ -250,6 +272,9 @@ func printPlayscanReport(w *os.File, result *playscan.ScanResult, elapsed time.D
 		}
 		if f.Doc != "" {
 			dim.Fprintf(w, "             %s\n", f.Doc)
+		}
+		if f.Rule != "" {
+			dim.Fprintf(w, "             rule: %s\n", f.Rule)
 		}
 		fmt.Fprintln(w)
 	}

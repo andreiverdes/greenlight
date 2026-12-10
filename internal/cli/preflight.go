@@ -415,6 +415,11 @@ func printPreflightFinding(w *os.File, f preflight.Finding) {
 		dim.Fprintf(w, "             %s\n", f.Doc)
 	}
 
+	// The id .greenlight.yml uses to tune or silence this check.
+	if f.Rule != "" {
+		dim.Fprintf(w, "             rule: %s\n", f.Rule)
+	}
+
 	fmt.Fprintln(w)
 }
 
@@ -474,7 +479,7 @@ func printPreflightFooter(w *os.File, result *preflight.Result) {
 	}
 	if len(sources) > 0 {
 		var parts []string
-		for _, src := range []string{"metadata", "codescan", "privacy", "ipa"} {
+		for _, src := range []string{"metadata", "codescan", "privacy", "playscan", "ipa", "scan"} {
 			if n, ok := sources[src]; ok {
 				parts = append(parts, fmt.Sprintf("%s: %d", src, n))
 			}

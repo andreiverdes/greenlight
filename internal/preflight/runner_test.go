@@ -268,3 +268,54 @@ func TestArchiveFailureKeepsSourceFindings(t *testing.T) {
 		t.Error("source playscan findings were discarded when the archive scan failed")
 	}
 }
+
+// .greenlight.yml reaches the metadata, privacy, Play and IPA findings by rule
+// id, so a reviewed false positive can be silenced and --exit-code can gate.
+func TestRunAppliesConfigToEveryScanner(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, root, "app/build.gradle", "android {\n  defaultConfig {\n    targetSdk = 36\n  }\n}\n")
+	mustWrite(t, root, "app/src/main/AndroidManifest.xml", `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.app">
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <application />
+</manifest>`)
+	mustWrite(t, root, "App.swift", "import SwiftUI\n")
+
+	result, err := Run(root, "", "", false)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	has := func(r *Result, rule string) *Finding {
+		for i := range r.Findings {
+			if r.Findings[i].Rule == rule {
+				return &r.Findings[i]
+			}
+		}
+		return nil
+	}
+	if has(result, "play-perm-sms") == nil || has(result, "play-perm-query-all-packages") == nil || has(result, "privacy-manifest-missing") == nil {
+		t.Fatalf("baseline findings missing: %+v", result.Findings)
+	}
+
+	mustWrite(t, root, ".greenlight.yml", "rules:\n"+
+		"  play-perm-sms:\n    enabled: false\n"+
+		"  play-perm-query-all-packages:\n    severity: info\n"+
+		"  privacy-manifest-missing:\n    severity: warn\n")
+	result, err = Run(root, "", "", false)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if f := has(result, "play-perm-sms"); f != nil {
+		t.Errorf("disabled rule still reported: %s", f.Title)
+	}
+	if f := has(result, "play-perm-query-all-packages"); f == nil || f.Severity != "INFO" {
+		t.Errorf("severity override not applied: %+v", f)
+	}
+	if f := has(result, "privacy-manifest-missing"); f == nil || f.Severity != "WARN" {
+		t.Errorf("severity override not applied to privacy: %+v", f)
+	}
+	if result.Summary.Critical != 0 || result.Summary.High != 0 {
+		t.Errorf("summary must reflect the overrides: %+v", result.Summary)
+	}
+}

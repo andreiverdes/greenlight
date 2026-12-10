@@ -58,3 +58,50 @@ func TestScanSkipsSymlinkedFiles(t *testing.T) {
 		}
 	}
 }
+
+// A Flutter app built with Firebase Analytics' no-IDFA subspec, declaring
+// NSPrivacyTracking false and never linking AdSupport, has no tracking path
+// for ATT to gate: the finding drops to INFO and says why. The generated
+// plugin registrant is not evidence of anything.
+func TestTrackingWithoutAdIDDowngradesATT(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"ios/Runner", "lib"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, dir, "ios/Podfile", "$FirebaseAnalyticsWithoutAdIdSupport = true\n")
+	writeFile(t, dir, "ios/Runner/PrivacyInfo.xcprivacy", "<plist><dict><key>NSPrivacyTracking</key><false/></dict></plist>")
+	writeFile(t, dir, "ios/Runner/GeneratedPluginRegistrant.m", "#import <firebase_analytics/FirebaseAnalyticsPlugin.h>\n#import <google_mobile_ads/FLTGoogleMobileAdsPlugin.h>\n")
+	// A comment naming an ads SDK is not one.
+	writeFile(t, dir, "lib/analytics.dart", "import 'package:firebase_analytics/firebase_analytics.dart';\n// Attribution links (Google Ads, AdMob) may come later.\n")
+
+	res, err := Scan(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.TrackingSDKs) != 1 || res.TrackingSDKs[0] != "Firebase Analytics" {
+		t.Fatalf("TrackingSDKs = %v, want only Firebase Analytics (from Dart code, not the registrant or a comment)", res.TrackingSDKs)
+	}
+	var att *Finding
+	for i := range res.Findings {
+		if res.Findings[i].Rule == "privacy-tracking-no-att" {
+			att = &res.Findings[i]
+		}
+	}
+	if att == nil || att.Severity != "INFO" {
+		t.Fatalf("want the ATT finding downgraded to INFO, got %+v", att)
+	}
+
+	// The same app reading the IDFA still needs ATT.
+	writeFile(t, dir, "ios/Runner/Ads.swift", "import AdSupport\nlet id = ASIdentifierManager.shared().advertisingIdentifier\n")
+	res, err = Scan(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range res.Findings {
+		if f.Rule == "privacy-tracking-no-att" && f.Severity != "CRITICAL" {
+			t.Errorf("IDFA access must keep the ATT finding CRITICAL, got %s", f.Severity)
+		}
+	}
+}

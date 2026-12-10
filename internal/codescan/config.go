@@ -10,12 +10,14 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/RevylAI/greenlight/internal/ruleid"
 	"gopkg.in/yaml.v3"
 )
 
-// Config is the optional .greenlight.yml that tunes the code scan: disable rules,
-// override a rule's severity, or ignore file paths. It applies to the code scan
-// only (the rule engine); the privacy/ipa/metadata scanners are unaffected.
+// Config is the optional .greenlight.yml that tunes the checks: disable a rule,
+// override its severity, or ignore file paths, globally or for one rule. Rule
+// ids cover the code scan's rules and every privacy, IPA, metadata and Play
+// check (package ruleid), so preflight applies the same file to all of them.
 type Config struct {
 	Rules  map[string]RuleConfig `yaml:"rules"`
 	Ignore []string              `yaml:"ignore"`
@@ -24,7 +26,10 @@ type Config struct {
 // RuleConfig overrides a single rule by id.
 type RuleConfig struct {
 	Enabled  *bool  `yaml:"enabled"`  // nil = default (enabled); false disables the rule
-	Severity string `yaml:"severity"` // "" = default; otherwise info|warn|critical
+	Severity string `yaml:"severity"` // "" = default; otherwise info|warn|high|critical
+	// Ignore drops this rule's findings on matching paths, using the same
+	// glob forms as the top-level ignore list.
+	Ignore []string `yaml:"ignore"`
 }
 
 // configNames are the filenames LoadConfig looks for in the project root.
@@ -94,17 +99,19 @@ func (c *Config) validate() error {
 		}
 	}
 	for id, rc := range c.Rules {
-		r, ok := rulesByID[id]
-		if !ok {
-			return fmt.Errorf("unknown rule id %q (run 'greenlight codescan' to see rule ids in the output, or check the docs)", id)
+		r, isCodeRule := rulesByID[id]
+		if _, isCheck := ruleid.Scanner(id); !isCodeRule && !isCheck {
+			return fmt.Errorf("unknown rule id %q (rule ids are shown on every finding; see the Configuration section of the README for the list)", id)
 		}
 		if rc.Severity != "" {
 			if _, ok := parseSeverity(rc.Severity); !ok {
-				return fmt.Errorf("rule %q: invalid severity %q (use info, warn, or critical)", id, rc.Severity)
+				return fmt.Errorf("rule %q: invalid severity %q (use info, warn, high, or critical)", id, rc.Severity)
 			}
-			// Only PatternRule carries a single configurable severity; the others
-			// emit per-finding severities, so an override there would be a no-op.
-			if _, ok := r.(*PatternRule); !ok {
+			// Only PatternRule carries a single configurable severity; the other
+			// code scan rules emit per-finding severities, so an override there
+			// would be a no-op. Checks outside the code scan are re-graded per
+			// finding, so any of them accepts one.
+			if _, ok := r.(*PatternRule); isCodeRule && !ok {
 				return fmt.Errorf("rule %q doesn't support a severity override; use enabled: true/false instead", id)
 			}
 		}
@@ -170,16 +177,66 @@ func (c *Config) applyRules(rules []Rule) []Rule {
 	return out
 }
 
-// ignores reports whether a relative path matches any ignore glob. It supports
-// exact globs (path.Match), basename globs like "*.generated.ts", bare directory
-// or segment names ("vendor"), and path prefixes ("src/legacy").
+// ignores reports whether a relative path matches any top-level ignore glob.
 func (c *Config) ignores(relPath string) bool {
 	if c == nil {
 		return false
 	}
+	return matchesAny(c.Ignore, relPath)
+}
+
+// Override applies the config to one finding from any scanner, identified by
+// its rule id and the file it points at (relative to the project; "" when it
+// has none). keep is false when the rule is disabled or the file is ignored,
+// globally or for that rule; severity is the override ("INFO", "WARN", "HIGH",
+// "CRITICAL"), or "" to keep the finding's own.
+func (c *Config) Override(rule, file string) (severity string, keep bool) {
+	if c == nil {
+		return "", true
+	}
+	if file != "" && matchesAny(c.Ignore, file) {
+		return "", false
+	}
+	rc, ok := c.Rules[rule]
+	if !ok || rule == "" {
+		return "", true
+	}
+	if rc.Enabled != nil && !*rc.Enabled {
+		return "", false
+	}
+	if file != "" && matchesAny(rc.Ignore, file) {
+		return "", false
+	}
+	if sev, ok := parseSeverity(rc.Severity); ok {
+		return sev.String(), true
+	}
+	return "", true
+}
+
+// filterFindings drops code scan findings on a path its rule ignores. Disabled
+// rules, severities and the top-level ignore list are applied earlier, to the
+// rule set and the file walk.
+func (c *Config) filterFindings(findings []Finding) []Finding {
+	if c == nil {
+		return findings
+	}
+	out := findings[:0]
+	for _, f := range findings {
+		if rc, ok := c.Rules[f.Rule]; ok && matchesAny(rc.Ignore, f.File) {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// matchesAny reports whether a relative path matches any glob. It supports
+// exact globs (path.Match), basename globs like "*.generated.ts", bare directory
+// or segment names ("vendor"), and path prefixes ("src/legacy").
+func matchesAny(globs []string, relPath string) bool {
 	rel := filepath.ToSlash(relPath)
 	base := path.Base(rel)
-	for _, g := range c.Ignore {
+	for _, g := range globs {
 		g = filepath.ToSlash(strings.TrimSpace(g))
 		if g == "" {
 			continue

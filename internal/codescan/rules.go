@@ -110,14 +110,10 @@ func AllRules() []Rule {
 			severity:  SeverityHigh,
 			detail:    "Using advertising or tracking SDKs requires App Tracking Transparency.",
 			fix:       "Implement ATT prompt before any tracking. Add NSUserTrackingUsageDescription to Info.plist.",
-			languages: []string{"swift", "objc", "typescript", "javascript"},
-			patterns: []*regexp.Regexp{
-				regexp.MustCompile(`(?i)(firebase.*analytics|google.*analytics|facebook.*sdk|fbsdk|adjust.*sdk|appsflyer|mixpanel)`),
-				regexp.MustCompile(`(?i)(import\s+Amplitude|AmplitudeSwift|amplitude\.init|Amplitude\.instance|amplitude-js|@amplitude/)`),
-				regexp.MustCompile(`(?i)(import.*@segment/|analytics-react-native|SegmentAnalytics|createClient.*writeKey)`),
-			},
+			languages: attLanguages,
+			patterns:  append(append([]*regexp.Regexp{}, attAdIDOnlyPatterns...), attTrackingPatterns...),
 			antiPatterns: []*regexp.Regexp{
-				regexp.MustCompile(`(?i)(ATTrackingManager|requestTrackingAuthorization|AppTrackingTransparency|expo-tracking-transparency)`),
+				regexp.MustCompile(`(?i)(ATTrackingManager|requestTrackingAuthorization|AppTrackingTransparency|app_tracking_transparency|expo-tracking-transparency)`),
 			},
 			antiPatternsGlobal: true,
 			firstMatchOnly:     true,
@@ -146,9 +142,11 @@ func AllRules() []Rule {
 			severity:  SeverityHigh,
 			detail:    "Apps with IAP must include a 'Restore Purchases' button.",
 			fix:       "Add a 'Restore Purchases' button that calls restoreCompletedTransactions or equivalent.",
-			languages: []string{"swift", "objc", "typescript", "javascript"},
+			languages: iapLanguages,
 			patterns: []*regexp.Regexp{
 				regexp.MustCompile(`(?i)(SKPaymentQueue|StoreKit|Product\.purchase|purchaseProduct|expo-in-app-purchases|react-native-iap|RevenueCat)`),
+				// Flutter: the in_app_purchase plugin and RevenueCat's purchases_flutter.
+				regexp.MustCompile(`(package:in_app_purchase|InAppPurchase\.instance|package:purchases_flutter)`),
 			},
 			antiPatterns: []*regexp.Regexp{
 				regexp.MustCompile(`(?i)(restoreCompletedTransactions|restore.*purchase|restorePurchase|customerInfo|syncPurchases)`),
@@ -325,6 +323,36 @@ func AllRules() []Rule {
 	// licensing, a legal opinion. Append those advisories last.
 	return append(rules, cryptoComplianceRules()...)
 }
+
+// attLanguages are where tracking SDKs and the ATT prompt show up: native iOS
+// code, React Native / Expo JavaScript, and Flutter's Dart.
+var attLanguages = []string{"swift", "objc", "typescript", "javascript", "dart"}
+
+// attAdIDOnlyPatterns match analytics SDKs whose only tracking path is the
+// advertising identifier. Built without ad-ID support they need no ATT prompt
+// (see package adid).
+var attAdIDOnlyPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)(firebase.*analytics|google.*analytics)`),
+}
+
+// attTrackingPatterns match ad, attribution and product-analytics SDKs that
+// track by design, which always need ATT.
+var attTrackingPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)(facebook.*sdk|fbsdk|adjust.*sdk|appsflyer|mixpanel)`),
+	regexp.MustCompile(`(?i)(import\s+Amplitude|AmplitudeSwift|amplitude\.init|Amplitude\.instance|amplitude-js|@amplitude/)`),
+	regexp.MustCompile(`(?i)(import.*@segment/|analytics-react-native|SegmentAnalytics|createClient.*writeKey)`),
+}
+
+// iapLanguages are where store purchase code lives, Flutter's Dart included.
+var iapLanguages = []string{"swift", "objc", "typescript", "javascript", "dart"}
+
+// iapConsumablePattern matches purchases of consumable products, which cannot
+// be restored and so need no Restore Purchases button.
+var iapConsumablePattern = regexp.MustCompile(`(?i)(buyConsumable|\.consumable\b|isConsumable\s*:\s*true)`)
+
+// iapRestorablePattern matches non-consumable products and subscriptions, the
+// purchases Guideline 3.1.1 requires a restore mechanism for.
+var iapRestorablePattern = regexp.MustCompile(`(?i)(buyNonConsumable|non_?consumable|auto_?renewable|non_?renewing|nonRenewable|SubscriptionInfo|subscriptionPeriod|subscriptionGroup|requestSubscription|getSubscriptions|purchaseSubscription|subscriptionOfferDetails|SubscriptionStoreView|ProductType\.subs\b|['"]subs['"])`)
 
 // PatternRule matches regex patterns against file lines.
 type PatternRule struct {
@@ -570,7 +598,7 @@ type PlistKeyRule struct {
 }
 
 func (r *PlistKeyRule) Applies(fc FileContext) bool {
-	return fc.Language == "plist" && strings.HasSuffix(strings.ToLower(fc.RelPath), "info.plist")
+	return fc.Language == "plist" && isInfoPlist(fc.RelPath)
 }
 
 func (r *PlistKeyRule) Check(fc FileContext) []Finding {
@@ -678,7 +706,7 @@ type ExportComplianceRule struct {
 }
 
 func (r *ExportComplianceRule) Applies(fc FileContext) bool {
-	if fc.Language == "plist" && strings.HasSuffix(strings.ToLower(fc.RelPath), "info.plist") {
+	if fc.Language == "plist" && isInfoPlist(fc.RelPath) {
 		return true
 	}
 	// Match the Expo config files by exact name, not a trimmed basename — source
@@ -710,4 +738,11 @@ func (r *ExportComplianceRule) Check(fc FileContext) []Finding {
 		Fix:      "Set ITSAppUsesNonExemptEncryption in Info.plist (or ios.config.usesNonExemptEncryption in app.json): false if you only use exempt encryption like HTTPS, true (with documentation) otherwise.",
 		File:     fc.RelPath,
 	}}
+}
+
+// isInfoPlist reports whether a path is an Info.plist. It matches the base name
+// exactly: Flutter's ios/Flutter/AppFrameworkInfo.plist describes the Dart
+// App.framework, not the app, and only shares the suffix.
+func isInfoPlist(relPath string) bool {
+	return strings.EqualFold(filepath.Base(relPath), "Info.plist")
 }

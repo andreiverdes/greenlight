@@ -13,7 +13,10 @@ import (
 
 // Finding is the unified finding type across all scanners.
 type Finding struct {
-	Source   string `json:"source"`   // "codescan", "privacy", "ipa", "metadata", "playscan"
+	Source string `json:"source"` // "codescan", "privacy", "ipa", "metadata", "playscan"
+	// Rule is the check's stable id, the key .greenlight.yml uses to disable
+	// it, re-grade it, or ignore it on some paths. Empty for scanner errors.
+	Rule     string `json:"rule,omitempty"`
 	Severity string `json:"severity"` // "CRITICAL", "HIGH", "WARN", "INFO"
 	// Guideline is an Apple review guideline section ("5.1.1") for iOS
 	// findings, or a named Google Play policy ("Target API level") for Android
@@ -78,7 +81,9 @@ func Run(projectPath string, ipaPath string, androidArtifact string, verbose boo
 		AndroidArtifact: androidArtifact,
 	}
 
-	// Optional .greenlight.yml (rule overrides / ignores) for the code scan.
+	// Optional .greenlight.yml: rule overrides and ignores for every scanner.
+	// The code scan applies it to its rule set and file walk; the other
+	// scanners' findings are filtered and re-graded by rule id below.
 	cfg, err := codescan.LoadConfig(projectPath)
 	if err != nil {
 		return nil, fmt.Errorf("config: %w", err)
@@ -136,6 +141,7 @@ func Run(projectPath string, ipaPath string, androidArtifact string, verbose boo
 			for _, f := range findings {
 				result.Findings = append(result.Findings, Finding{
 					Source:    "codescan",
+					Rule:      f.Rule,
 					Severity:  f.Severity.String(),
 					Guideline: f.Guideline,
 					Title:     f.Title,
@@ -168,6 +174,7 @@ func Run(projectPath string, ipaPath string, androidArtifact string, verbose boo
 			for _, f := range privResult.Findings {
 				result.Findings = append(result.Findings, Finding{
 					Source:    "privacy",
+					Rule:      f.Rule,
 					Severity:  f.Severity,
 					Guideline: f.Guideline,
 					Title:     f.Title,
@@ -198,35 +205,42 @@ func Run(projectPath string, ipaPath string, androidArtifact string, verbose boo
 			// (which marks the run incomplete) and whatever did scan is still
 			// merged, so a broken --apk cannot silently erase the source
 			// findings that already succeeded.
+			//
+			// The archive runs first: its merged manifest carries the targetSdk
+			// that actually ships, which the source scan uses when the Gradle
+			// value is not a literal (Flutter's flutter.targetSdkVersion).
 			var results []*playscan.ScanResult
-			if isAndroid {
-				playResult, err := playscan.Scan(projectPath)
-				if err != nil {
-					errs <- err
-				} else {
-					results = append(results, playResult)
-				}
-			}
+			var artifactTargetSDK int
 			if androidArtifact != "" {
 				archiveResult, err := playscan.ScanArchive(androidArtifact)
 				if err != nil {
 					errs <- err
 				} else {
 					results = append(results, archiveResult)
+					artifactTargetSDK = archiveResult.TargetSDK
+				}
+			}
+			if isAndroid {
+				playResult, err := playscan.ScanWithTargetSDK(projectPath, artifactTargetSDK)
+				if err != nil {
+					errs <- err
+				} else {
+					results = append(results, playResult)
 				}
 			}
 
 			mu.Lock()
 			for _, playResult := range results {
-				if playResult.PackageName != "" {
+				if playResult.PackageName != "" && result.PackageName == "" {
 					result.PackageName = playResult.PackageName
 				}
-				if playResult.TargetSDK != 0 {
+				if playResult.TargetSDK != 0 && result.TargetSDK == 0 {
 					result.TargetSDK = playResult.TargetSDK
 				}
 				for _, f := range playResult.Findings {
 					result.Findings = append(result.Findings, Finding{
 						Source:    "playscan",
+						Rule:      f.Rule,
 						Severity:  f.Severity,
 						Guideline: f.Policy,
 						Title:     f.Title,
@@ -242,31 +256,31 @@ func Run(projectPath string, ipaPath string, androidArtifact string, verbose boo
 		}()
 	}
 
-	// 5. IPA inspection (if path provided)
+	// 5. IPA inspection (if path provided). Its app name and bundle id come
+	// from the built Info.plist, so they are applied once every scanner is
+	// done, overriding the source metadata rather than racing it.
+	var ipaResult *ipa.InspectResult
 	if ipaPath != "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ipaResult, err := ipa.Inspect(ipaPath)
+			res, err := ipa.Inspect(ipaPath)
 			if err != nil {
 				errs <- err
 				return
 			}
 			mu.Lock()
-			if ipaResult.AppName != "" {
-				result.AppName = ipaResult.AppName
-			}
-			if ipaResult.BundleID != "" {
-				result.BundleID = ipaResult.BundleID
-			}
-			for _, f := range ipaResult.Findings {
+			ipaResult = res
+			for _, f := range res.Findings {
 				result.Findings = append(result.Findings, Finding{
 					Source:    "ipa",
+					Rule:      f.Rule,
 					Severity:  f.Severity,
 					Guideline: f.Guideline,
 					Title:     f.Title,
 					Detail:    f.Detail,
 					Fix:       f.Fix,
+					File:      f.File,
 				})
 			}
 			mu.Unlock()
@@ -275,6 +289,17 @@ func Run(projectPath string, ipaPath string, androidArtifact string, verbose boo
 
 	wg.Wait()
 	close(errs)
+
+	if ipaResult != nil {
+		if ipaResult.AppName != "" {
+			result.AppName = ipaResult.AppName
+		}
+		if ipaResult.BundleID != "" {
+			result.BundleID = ipaResult.BundleID
+		}
+	}
+
+	result.Findings = applyConfig(cfg, result.Findings)
 
 	// Deduplicate findings with the same title from different scanners
 	result.Findings = dedup(result.Findings)
@@ -318,6 +343,31 @@ func computeSummary(findings []Finding) Summary {
 	// surfaced separately and drive the NEEDS REVIEW headline / --exit-code.
 	s.Passed = s.Critical == 0
 	return s
+}
+
+// applyConfig applies .greenlight.yml to the findings of the scanners outside
+// the code scan (which applied it itself): disabled rules and ignored paths
+// are dropped, severity overrides re-grade the finding.
+func applyConfig(cfg *codescan.Config, findings []Finding) []Finding {
+	if cfg == nil {
+		return findings
+	}
+	out := findings[:0]
+	for _, f := range findings {
+		if f.Source == "codescan" {
+			out = append(out, f)
+			continue
+		}
+		sev, keep := cfg.Override(f.Rule, f.File)
+		if !keep {
+			continue
+		}
+		if sev != "" {
+			f.Severity = sev
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 // dedup removes findings with the same title, keeping the highest severity.

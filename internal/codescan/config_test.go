@@ -87,3 +87,68 @@ func TestIgnores(t *testing.T) {
 		}
 	}
 }
+
+// .greenlight.yml tunes the privacy, IPA, metadata and Play checks by rule id
+// too: they validate, accept any severity (they are re-graded per finding),
+// and can be disabled or ignored per path.
+func TestConfigOverridesChecksOutsideCodeScan(t *testing.T) {
+	dir := t.TempDir()
+	body := "rules:\n" +
+		"  ipa-framework-privacy-manifest:\n    ignore: [Turf.framework]\n" +
+		"  play-16kb-relro:\n    enabled: false\n" +
+		"  privacy-tracking-no-att:\n    severity: high\n" +
+		"  metadata-display-name-missing:\n    severity: info\n" +
+		"ignore:\n  - docs\n"
+	if err := os.WriteFile(filepath.Join(dir, ".greenlight.yml"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+
+	cases := []struct {
+		rule, file, wantSev string
+		wantKeep            bool
+	}{
+		{"ipa-framework-privacy-manifest", "Frameworks/Turf.framework", "", false},
+		{"ipa-framework-privacy-manifest", "Frameworks/Stripe.framework", "", true},
+		{"play-16kb-relro", "", "", false},
+		{"privacy-tracking-no-att", "", "HIGH", true},
+		{"metadata-display-name-missing", "ios/Runner/Info.plist", "INFO", true},
+		{"play-debuggable", "docs/AndroidManifest.xml", "", false}, // global ignore
+		{"play-debuggable", "app/src/main/AndroidManifest.xml", "", true},
+		{"", "", "", true}, // a finding with no rule id is never touched
+	}
+	for _, tc := range cases {
+		sev, keep := cfg.Override(tc.rule, tc.file)
+		if sev != tc.wantSev || keep != tc.wantKeep {
+			t.Errorf("Override(%q, %q) = (%q, %v), want (%q, %v)", tc.rule, tc.file, sev, keep, tc.wantSev, tc.wantKeep)
+		}
+	}
+}
+
+// A per-rule ignore drops that rule's code scan findings on matching paths
+// and leaves every other rule's findings there alone.
+func TestScanPerRuleIgnore(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "src/net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "src/net/Hosts.swift"), []byte("let host = \"10.1.2.3\"\nlet url = \"http://api.acme.io/v1\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{Rules: map[string]RuleConfig{"hardcoded-ipv4": {Ignore: []string{"src/net"}}}}
+	findings, err := NewScannerWithConfig(dir, false, cfg).Scan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range findings {
+		if f.Rule == "hardcoded-ipv4" {
+			t.Errorf("hardcoded-ipv4 finding survived its per-rule ignore: %+v", f)
+		}
+	}
+	if len(findings) == 0 {
+		t.Errorf("other rules on the ignored path must still report; got none")
+	}
+}

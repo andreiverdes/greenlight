@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
+	"sort"
 	"strings"
 
+	"github.com/RevylAI/greenlight/internal/ruleid"
 	"howett.net/plist"
 )
 
@@ -16,11 +19,17 @@ const maxPlistBytes = 16 << 20 // 16 MiB — orders of magnitude above any real 
 
 // Finding from IPA inspection.
 type Finding struct {
+	// Rule is the stable check id (see package ruleid) that .greenlight.yml
+	// uses to disable or re-grade the check.
+	Rule      string `json:"rule,omitempty"`
 	Severity  string `json:"severity"` // CRITICAL, WARN, INFO
 	Guideline string `json:"guideline,omitempty"`
 	Title     string `json:"title"`
 	Detail    string `json:"detail"`
 	Fix       string `json:"fix,omitempty"`
+	// File is the bundle path the finding is about, relative to the .app
+	// (e.g. "Frameworks/Foo.framework"), when it concerns one part of it.
+	File string `json:"file,omitempty"`
 }
 
 // InspectResult holds the full IPA inspection output.
@@ -61,6 +70,11 @@ func Inspect(ipaPath string) (*InspectResult, error) {
 		hasAssetCatalog bool
 		iconCount       int
 		frameworkDirs   = make(map[string]bool)
+		// frameworkHasPrivacy marks frameworks with a PrivacyInfo.xcprivacy
+		// anywhere inside them; appPrivacyBundles names the resource bundles
+		// at the app root that carry one.
+		frameworkHasPrivacy = make(map[string]bool)
+		appPrivacyBundles   []string
 	)
 
 	for _, f := range r.File {
@@ -79,6 +93,7 @@ func Inspect(ipaPath string) (*InspectResult, error) {
 	if appDir == "" {
 		result.Findings = append(result.Findings, Finding{
 			Severity: "CRITICAL",
+			Rule:     ruleid.IPAInvalidStructure,
 			Title:    "Invalid IPA structure",
 			Detail:   "No .app bundle found inside the IPA.",
 			Fix:      "Ensure you're inspecting a valid IPA built for distribution.",
@@ -111,7 +126,16 @@ func Inspect(ipaPath string) (*InspectResult, error) {
 			}
 		case strings.Contains(rel, ".framework/"):
 			parts := strings.SplitN(rel, ".framework/", 2)
-			frameworkDirs[parts[0]+".framework"] = true
+			fw := parts[0] + ".framework"
+			frameworkDirs[fw] = true
+			// A framework's manifest may sit at its root or, for a CocoaPods
+			// resource bundle, in a nested <Pod>_Privacy.bundle.
+			if path.Base(rel) == "PrivacyInfo.xcprivacy" {
+				frameworkHasPrivacy[fw] = true
+			}
+		case strings.HasSuffix(rel, ".bundle/PrivacyInfo.xcprivacy") && strings.Count(rel, "/") == 1:
+			// A pod's privacy resource bundle copied to the app root.
+			appPrivacyBundles = append(appPrivacyBundles, strings.TrimSuffix(rel, ".bundle/PrivacyInfo.xcprivacy"))
 		}
 	}
 
@@ -122,6 +146,7 @@ func Inspect(ipaPath string) (*InspectResult, error) {
 		result.Findings = append(result.Findings, Finding{
 			Severity:  "CRITICAL",
 			Guideline: "2.1",
+			Rule:      ruleid.IPAInfoPlistMissing,
 			Title:     "Missing Info.plist",
 			Detail:    "The app bundle does not contain an Info.plist file.",
 			Fix:       "This indicates a broken build. Rebuild your app.",
@@ -135,6 +160,7 @@ func Inspect(ipaPath string) (*InspectResult, error) {
 		result.Findings = append(result.Findings, Finding{
 			Severity:  "CRITICAL",
 			Guideline: "5.1.1",
+			Rule:      ruleid.IPAPrivacyManifestMissing,
 			Title:     "Missing PrivacyInfo.xcprivacy",
 			Detail:    "Privacy manifest is required since May 2024. Apps without it receive ITMS-91061 rejection.",
 			Fix:       "Add a PrivacyInfo.xcprivacy file to your app target. See: developer.apple.com/documentation/bundleresources/privacy-manifest-files",
@@ -148,6 +174,7 @@ func Inspect(ipaPath string) (*InspectResult, error) {
 		result.Findings = append(result.Findings, Finding{
 			Severity:  "WARN",
 			Guideline: "4.2",
+			Rule:      ruleid.IPALaunchStoryboardMissing,
 			Title:     "No launch storyboard detected",
 			Detail:    "Apps must use a launch storyboard (not a static launch image) for all device sizes.",
 			Fix:       "Add a LaunchScreen.storyboard to your project.",
@@ -160,6 +187,7 @@ func Inspect(ipaPath string) (*InspectResult, error) {
 		result.Findings = append(result.Findings, Finding{
 			Severity:  "CRITICAL",
 			Guideline: "2.3",
+			Rule:      ruleid.IPAAppIconMissing,
 			Title:     "No app icon found in bundle",
 			Detail:    "The IPA contains neither AppIcon assets nor a compiled asset catalog (Assets.car).",
 			Fix:       "Add a 1024x1024 app icon to your asset catalog.",
@@ -171,6 +199,7 @@ func Inspect(ipaPath string) (*InspectResult, error) {
 		result.Findings = append(result.Findings, Finding{
 			Severity:  "INFO",
 			Guideline: "2.3",
+			Rule:      ruleid.IPAAppIconUnverified,
 			Title:     "App icon could not be verified (compiled into Assets.car)",
 			Detail:    "Icons appear to ship inside the asset catalog; greenlight can't decode Assets.car to confirm a complete AppIcon set.",
 			Fix:       "Confirm your asset catalog has an AppIcon set with a 1024x1024 marketing icon.",
@@ -181,6 +210,7 @@ func Inspect(ipaPath string) (*InspectResult, error) {
 		result.Findings = append(result.Findings, Finding{
 			Severity:  "WARN",
 			Guideline: "2.3",
+			Rule:      ruleid.IPAAppIconSizes,
 			Title:     fmt.Sprintf("Only %d app icon size(s) found", iconCount),
 			Detail:    "Multiple icon sizes are typically required for different devices.",
 			Fix:       "Ensure your asset catalog includes icons for all required sizes.",
@@ -194,6 +224,7 @@ func Inspect(ipaPath string) (*InspectResult, error) {
 		result.Findings = append(result.Findings, Finding{
 			Severity:  "WARN",
 			Guideline: "2.4",
+			Rule:      ruleid.IPASize,
 			Title:     fmt.Sprintf("IPA size is %.0fMB — may exceed the cellular download limit", sizeMB),
 			Detail:    "Apps over 200MB cannot be downloaded over cellular without user confirmation. The thinned per-device size is usually smaller than the IPA.",
 			Fix:       "Consider On Demand Resources, app thinning, or reducing asset sizes.",
@@ -201,23 +232,33 @@ func Inspect(ipaPath string) (*InspectResult, error) {
 	} else if sizeMB > 150 {
 		result.Findings = append(result.Findings, Finding{
 			Severity: "INFO",
+			Rule:     ruleid.IPASize,
 			Title:    fmt.Sprintf("IPA size is %.0fMB — approaching the cellular limit", sizeMB),
 			Detail:   "The 200MB cellular download limit may impact conversion rates.",
 		})
 	}
 
-	// 6. Embedded frameworks should ship their own privacy manifests.
+	// 6. Embedded frameworks should ship their own privacy manifests, either
+	// at the framework root or in a resource bundle inside it or at the app
+	// root (CocoaPods names those <Pod>_Privacy.bundle).
+	missing := make([]string, 0, len(frameworkDirs))
 	for fw := range frameworkDirs {
-		// fw is the bundle path relative to the app (e.g. "Frameworks/Foo.framework").
-		if _, ok := files[appDir+fw+"/PrivacyInfo.xcprivacy"]; !ok {
-			result.Findings = append(result.Findings, Finding{
-				Severity:  "WARN",
-				Guideline: "5.1.1",
-				Title:     fmt.Sprintf("Framework '%s' missing privacy manifest", baseName(fw)),
-				Detail:    "Third-party frameworks must include their own PrivacyInfo.xcprivacy.",
-				Fix:       "Update the framework to a version that includes a privacy manifest, or contact the vendor.",
-			})
+		if !frameworkHasPrivacy[fw] && !privacyBundleFor(baseName(fw), appPrivacyBundles) {
+			missing = append(missing, fw)
 		}
+	}
+	sort.Strings(missing)
+	for _, fw := range missing {
+		// fw is the bundle path relative to the app (e.g. "Frameworks/Foo.framework").
+		result.Findings = append(result.Findings, Finding{
+			Rule:      ruleid.IPAFrameworkPrivacyManifest,
+			Severity:  "WARN",
+			Guideline: "5.1.1",
+			Title:     fmt.Sprintf("Framework '%s' missing privacy manifest", baseName(fw)),
+			Detail:    "Third-party frameworks must include their own PrivacyInfo.xcprivacy, at the framework root or in a resource bundle such as <Pod>_Privacy.bundle.",
+			Fix:       "Update the framework to a version that includes a privacy manifest, or contact the vendor.",
+			File:      fw,
+		})
 	}
 
 	return result, nil
@@ -258,6 +299,7 @@ func (r *InspectResult) checkInfoPlist(files map[string]*zip.File, appDir string
 	if err != nil {
 		r.Findings = append(r.Findings, Finding{
 			Severity: "INFO",
+			Rule:     ruleid.IPAInfoPlistUnparseable,
 			Title:    "Could not parse Info.plist",
 			Detail:   fmt.Sprintf("Info.plist is present but could not be decoded (%v); skipping its checks.", err),
 		})
@@ -266,6 +308,12 @@ func (r *InspectResult) checkInfoPlist(files map[string]*zip.File, appDir string
 
 	if s := stringValue(m, "CFBundleIdentifier"); s != "" {
 		r.BundleID = s
+	}
+	// The name under the icon, not the .app directory's (Flutter's is Runner).
+	if s := stringValue(m, "CFBundleDisplayName"); s != "" {
+		r.AppName = s
+	} else if s := stringValue(m, "CFBundleName"); s != "" {
+		r.AppName = s
 	}
 
 	r.checkBuildSDK(m)
@@ -279,6 +327,7 @@ func (r *InspectResult) checkInfoPlist(files map[string]*zip.File, appDir string
 			r.Findings = append(r.Findings, Finding{
 				Severity:  "WARN",
 				Guideline: rk.guideline,
+				Rule:      ruleid.IPAVersionMissing,
 				Title:     rk.title,
 				Detail:    fmt.Sprintf("Info.plist should contain a non-empty %s.", rk.key),
 				Fix:       "Set the missing key in your build settings / Info.plist.",
@@ -292,6 +341,7 @@ func (r *InspectResult) checkInfoPlist(files map[string]*zip.File, appDir string
 		r.Findings = append(r.Findings, Finding{
 			Severity:  "WARN",
 			Guideline: "2.3",
+			Rule:      ruleid.IPADisplayNameMissing,
 			Title:     "Missing CFBundleDisplayName / CFBundleName",
 			Detail:    "The app has no display name set.",
 			Fix:       "Set CFBundleDisplayName (or at least CFBundleName) in your Info.plist.",
@@ -304,6 +354,7 @@ func (r *InspectResult) checkInfoPlist(files map[string]*zip.File, appDir string
 			r.Findings = append(r.Findings, Finding{
 				Severity:  "WARN",
 				Guideline: "1.6",
+				Rule:      ruleid.IPAATSDisabled,
 				Title:     "App Transport Security disabled (NSAllowsArbitraryLoads = true)",
 				Detail:    "Disabling ATS globally allows insecure HTTP connections. Apple may require justification.",
 				Fix:       "Use HTTPS everywhere, or scope exceptions per-domain via NSExceptionDomains instead of a global override.",
@@ -323,6 +374,7 @@ func (r *InspectResult) checkInfoPlist(files map[string]*zip.File, appDir string
 			r.Findings = append(r.Findings, Finding{
 				Severity:  "CRITICAL",
 				Guideline: "5.1.1",
+				Rule:      ruleid.IPAPurposeStringEmpty,
 				Title:     fmt.Sprintf("%s purpose string is empty", ps.name),
 				Detail:    fmt.Sprintf("%s is declared but has no description.", ps.key),
 				Fix:       fmt.Sprintf("Add a specific, user-facing description for why your app needs %s access.", ps.name),
@@ -331,6 +383,7 @@ func (r *InspectResult) checkInfoPlist(files map[string]*zip.File, appDir string
 			r.Findings = append(r.Findings, Finding{
 				Severity:  "WARN",
 				Guideline: "5.1.1",
+				Rule:      ruleid.IPAPurposeStringVague,
 				Title:     fmt.Sprintf("%s purpose string may be too vague", ps.name),
 				Detail:    fmt.Sprintf("%s has a very short description. Apple rejects vague purpose strings.", ps.key),
 				Fix:       "Write a specific description: 'Take photos to attach to support tickets' NOT 'Camera access needed'.",
@@ -360,6 +413,7 @@ func (r *InspectResult) checkBuildSDK(m map[string]interface{}) {
 	if !ok {
 		r.Findings = append(r.Findings, Finding{
 			Severity: "INFO",
+			Rule:     ruleid.IPABuildSDKUnknown,
 			Title:    "Build SDK could not be determined",
 			Detail:   "Info.plist has no readable DTSDKName or DTPlatformVersion, so the iOS 26 SDK upload requirement could not be checked. Xcode writes these keys into every archive it builds.",
 			Fix:      "Archive the app with Xcode 26 or later and inspect the exported IPA.",
@@ -378,6 +432,7 @@ func (r *InspectResult) checkBuildSDK(m map[string]interface{}) {
 	}
 	r.Findings = append(r.Findings, Finding{
 		Severity: "CRITICAL",
+		Rule:     ruleid.IPABuildSDKOutdated,
 		Title:    fmt.Sprintf("Built with the %d SDK; App Store Connect requires the %d SDK", major, minUploadSDKMajor),
 		Detail: fmt.Sprintf("This build was produced with %s. Since April 28, 2026, apps uploaded to App Store Connect must be built with the iOS %d SDK (Xcode %d) or later, so the upload is rejected (ITMS-90725) before review.",
 			built, minUploadSDKMajor, minUploadSDKMajor),
@@ -403,6 +458,7 @@ func (r *InspectResult) checkPrivacyManifest(files map[string]*zip.File, appDir 
 	if err != nil {
 		r.Findings = append(r.Findings, Finding{
 			Severity: "INFO",
+			Rule:     ruleid.IPAPrivacyManifestUnparseable,
 			Title:    "Could not parse PrivacyInfo.xcprivacy",
 			Detail:   fmt.Sprintf("The privacy manifest is present but could not be decoded (%v); skipping its checks.", err),
 		})
@@ -413,6 +469,7 @@ func (r *InspectResult) checkPrivacyManifest(files map[string]*zip.File, appDir 
 		r.Findings = append(r.Findings, Finding{
 			Severity:  "WARN",
 			Guideline: "5.1.1",
+			Rule:      ruleid.IPAPrivacyManifestEmpty,
 			Title:     "PrivacyInfo.xcprivacy is empty",
 			Detail:    "The privacy manifest exists but declares nothing.",
 			Fix:       "Populate the privacy manifest with your app's actual API usage and tracking declarations.",
@@ -424,6 +481,7 @@ func (r *InspectResult) checkPrivacyManifest(files map[string]*zip.File, appDir 
 		r.Findings = append(r.Findings, Finding{
 			Severity:  "WARN",
 			Guideline: "5.1.2",
+			Rule:      ruleid.IPAPrivacyTrackingUndeclared,
 			Title:     "Privacy manifest missing NSPrivacyTracking declaration",
 			Detail:    "The privacy manifest should declare whether the app tracks users.",
 			Fix:       "Add NSPrivacyTracking (boolean) to your PrivacyInfo.xcprivacy.",
@@ -434,6 +492,7 @@ func (r *InspectResult) checkPrivacyManifest(files map[string]*zip.File, appDir 
 		r.Findings = append(r.Findings, Finding{
 			Severity:  "WARN",
 			Guideline: "5.1.1",
+			Rule:      ruleid.IPAPrivacyAPITypesUndeclared,
 			Title:     "Privacy manifest missing NSPrivacyAccessedAPITypes",
 			Detail:    "Required Reason APIs must be declared in the privacy manifest.",
 			Fix:       "Declare all Required Reason API usage in NSPrivacyAccessedAPITypes.",
@@ -444,6 +503,7 @@ func (r *InspectResult) checkPrivacyManifest(files map[string]*zip.File, appDir 
 		r.Findings = append(r.Findings, Finding{
 			Severity:  "INFO",
 			Guideline: "5.1.1",
+			Rule:      ruleid.IPAPrivacyDataTypesUndeclared,
 			Title:     "Privacy manifest does not declare collected data types",
 			Detail:    "NSPrivacyCollectedDataTypes should list what data your app collects.",
 			Fix:       "Declare collected data types to match your App Store privacy nutrition labels.",
@@ -485,4 +545,27 @@ func baseName(p string) string {
 		return p[i+1:]
 	}
 	return p
+}
+
+// privacyBundleFor reports whether one of the app-root resource bundles is the
+// privacy bundle of framework fw. CocoaPods names a pod's bundle after the pod
+// plus a "_Privacy" style suffix ("GoogleUtilities_Privacy",
+// "GTMSessionFetcher_Core_Privacy", "google_sign_in_ios_privacy"), or plain
+// "<Pod>Bundle"/"<Pod>Resources".
+func privacyBundleFor(fw string, bundles []string) bool {
+	name := strings.ToLower(strings.TrimSuffix(fw, ".framework"))
+	for _, b := range bundles {
+		b = strings.ToLower(b)
+		if !strings.HasPrefix(b, name) {
+			continue
+		}
+		rest := b[len(name):]
+		switch {
+		case rest == "", rest == "bundle", rest == "resources":
+			return true
+		case (rest[0] == '_' || rest[0] == '-') && strings.HasSuffix(rest, "privacy"):
+			return true
+		}
+	}
+	return false
 }

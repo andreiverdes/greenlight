@@ -318,6 +318,50 @@ func buildTestELF(align uint64, relro bool) []byte {
 	return buf
 }
 
+// buildTestDynamicELF produces a 64-bit ARM shared object with a read-only and
+// a writable 16 KB-aligned LOAD segment and a PT_DYNAMIC segment, without
+// GNU_RELRO. The dynamic section sits at dynOffset (past the 64 KB header
+// window when large, like the end of a real library) and lists a RELA table
+// when relocs is set; otherwise only symbol-table tags, like Flutter's
+// libapp.so.
+func buildTestDynamicELF(relocs bool, dynOffset int) []byte {
+	const phoff, phentsize, phnum = 64, 56, 3
+	var dyn [][2]uint64
+	dyn = append(dyn, [2]uint64{4, 0x300}, [2]uint64{5, 0x1e8}, [2]uint64{6, 0x270}) // HASH, STRTAB, SYMTAB
+	if relocs {
+		dyn = append(dyn, [2]uint64{7, 0x5b30}, [2]uint64{8, 24}) // RELA, RELASZ
+	}
+	dyn = append(dyn, [2]uint64{0, 0}) // NULL
+	dynSize := len(dyn) * 16
+
+	buf := make([]byte, dynOffset+dynSize)
+	copy(buf, []byte{0x7f, 'E', 'L', 'F', 2, 1, 1})
+	binary.LittleEndian.PutUint16(buf[16:], 3)    // ET_DYN
+	binary.LittleEndian.PutUint16(buf[18:], 0xB7) // EM_AARCH64
+	binary.LittleEndian.PutUint32(buf[20:], 1)
+	binary.LittleEndian.PutUint64(buf[32:], phoff)
+	binary.LittleEndian.PutUint16(buf[52:], 64)
+	binary.LittleEndian.PutUint16(buf[54:], phentsize)
+	binary.LittleEndian.PutUint16(buf[56:], phnum)
+
+	writeProg := func(idx int, ptype, flags uint32, offset, size, align uint64) {
+		off := phoff + idx*phentsize
+		binary.LittleEndian.PutUint32(buf[off:], ptype)
+		binary.LittleEndian.PutUint32(buf[off+4:], flags)
+		binary.LittleEndian.PutUint64(buf[off+8:], offset)
+		binary.LittleEndian.PutUint64(buf[off+32:], size)
+		binary.LittleEndian.PutUint64(buf[off+48:], align)
+	}
+	writeProg(0, 1, 4, 0, uint64(dynOffset), 16384)               // PT_LOAD R
+	writeProg(1, 1, 6, uint64(dynOffset), uint64(dynSize), 16384) // PT_LOAD RW
+	writeProg(2, 2, 6, uint64(dynOffset), uint64(dynSize), 8)     // PT_DYNAMIC
+	for i, e := range dyn {
+		binary.LittleEndian.PutUint64(buf[dynOffset+i*16:], e[0])
+		binary.LittleEndian.PutUint64(buf[dynOffset+i*16+8:], e[1])
+	}
+	return buf
+}
+
 // buildTestAPK writes an APK containing a compiled manifest and the given
 // native libraries.
 func buildTestAPK(t *testing.T, libs map[string][]byte) string {
@@ -434,7 +478,7 @@ func TestScanArchiveIgnoresNon64BitABIs(t *testing.T) {
 
 func TestScanArchiveFlagsMissingRelro(t *testing.T) {
 	apk := buildTestAPK(t, map[string][]byte{
-		"lib/arm64-v8a/libnorelro.so": buildTestELF(16384, false),
+		"lib/arm64-v8a/libnorelro.so": buildTestDynamicELF(true, 4096),
 	})
 	res, err := ScanArchive(apk)
 	if err != nil {
@@ -1304,5 +1348,40 @@ func TestReadELFAlignmentFromHeaderWindow(t *testing.T) {
 	readELFAlignment(&lib, far)
 	if lib.ParseErr == nil {
 		t.Error("program headers outside the read window should fail to parse")
+	}
+}
+
+// GNU_RELRO only protects data the loader relocates. A library with no
+// dynamic relocations (Flutter's libapp.so, whose writable page holds just the
+// dynamic section) or no writable segment has nothing to protect and must not
+// be reported; one with relocations still is, wherever its dynamic section
+// lies in the file.
+func TestScanArchiveRelroOnlyForRelocatedLibraries(t *testing.T) {
+	cases := []struct {
+		name string
+		lib  []byte
+		want bool
+	}{
+		{"no relocations, dynamic past the header window", buildTestDynamicELF(false, 200<<10), false},
+		{"no relocations, dynamic inside the header window", buildTestDynamicELF(false, 4096), false},
+		{"no writable segment", buildTestELF(16384, false), false},
+		{"relocations, dynamic past the header window", buildTestDynamicELF(true, 200<<10), true},
+		{"GNU_RELRO present", buildTestELF(16384, true), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			apk := buildTestAPK(t, map[string][]byte{"lib/arm64-v8a/libx.so": tc.lib})
+			res, err := ScanArchive(apk)
+			if err != nil {
+				t.Fatalf("ScanArchive: %v", err)
+			}
+			f := findByTitle(res.Findings, "Native libraries are missing GNU_RELRO")
+			if got := f != nil; got != tc.want {
+				t.Errorf("RELRO finding = %v, want %v", got, tc.want)
+			}
+			if f != nil && f.Rule != "play-16kb-relro" {
+				t.Errorf("Rule = %q, want play-16kb-relro", f.Rule)
+			}
+		})
 	}
 }

@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/RevylAI/greenlight/internal/srcwalk"
 )
 
 // Scanner walks a project directory and runs pattern-based checks.
@@ -95,6 +97,10 @@ func (s *Scanner) Scan() ([]Finding, error) {
 				}
 				hits := rule.Check(fc)
 				if len(hits) > 0 {
+					id := ruleIDOf(rule)
+					for i := range hits {
+						hits[i].Rule = id
+					}
 					mu.Lock()
 					findings = append(findings, hits...)
 					mu.Unlock()
@@ -109,7 +115,8 @@ func (s *Scanner) Scan() ([]Finding, error) {
 	// across the whole project, so the same project-level fact isn't reported
 	// once per file that happens to trigger it.
 	findings = dedupOnceRules(s.rules, findings)
-	return findings, nil
+	findings = s.applyProjectFacts(files, findings)
+	return s.cfg.filterFindings(findings), nil
 }
 
 // dedupOnceRules keeps a single finding (by title) for each firstMatchOnly rule.
@@ -154,19 +161,13 @@ func dedupOnceRules(rules []Rule, findings []Finding) []Finding {
 func (s *Scanner) collectFiles() ([]FileContext, error) {
 	var files []FileContext
 
-	skipDirs := map[string]bool{
-		"node_modules": true, ".git": true, "Pods": true,
-		"build": true, "dist": true, ".expo": true,
-		"DerivedData": true, ".next": true, "vendor": true,
-	}
-
 	err := filepath.Walk(s.root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil // skip errors
 		}
 
 		if info.IsDir() {
-			if skipDirs[info.Name()] {
+			if path != s.root && srcwalk.SkipDir(info.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -179,7 +180,7 @@ func (s *Scanner) collectFiles() ([]FileContext, error) {
 		}
 
 		lang := detectLanguage(path)
-		if lang == "" {
+		if lang == "" || srcwalk.IsGenerated(info.Name()) {
 			return nil
 		}
 
@@ -220,6 +221,8 @@ func detectLanguage(path string) string {
 		return "typescript"
 	case ".js", ".jsx":
 		return "javascript"
+	case ".dart":
+		return "dart"
 	case ".plist":
 		return "plist"
 	case ".entitlements":
